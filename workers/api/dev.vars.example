@@ -1,0 +1,20 @@
+# Copy to workers/api/.dev.vars for local Wrangler development.
+# Never commit the copied .dev.vars file or real credentials.
+SUPABASE_URL=https://<project-ref>.supabase.co
+SUPABASE_ANON_KEY=<public-anon-or-publishable-key>
+SUPABASE_SERVICE_ROLE_KEY=<server-only-service-role-key>
+PLAYBACK_TOKEN_SECRET=<random-secret-at-least-32-characters>
+PROCESSOR_SHARED_SECRET=<same-random-secret-configured-in-transcoder>
+FFMPEG_PROCESSOR_URL=http://127.0.0.1:8080
+APP_ORIGINS=http://localhost:5173
+API_ORIGIN=http://127.0.0.1:8787
+PAYMENTS_ENABLED=false
+
+# Optional. Leave blank to deliver media directly through the Worker.
+# If configured, Bunny must use the Worker as origin and bypass cache for /v1/media/*.
+BUNNY_CDN_BASE_URL=
+
+# Add Razorpay secrets only when using verified Razorpay test credentials.
+# RAZORPAY_KEY_ID=
+# RAZORPAY_KEY_SECRET=
+# RAZORPAY_WEBHOOK_SECRET=
