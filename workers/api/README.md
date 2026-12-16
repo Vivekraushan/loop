@@ -6,7 +6,9 @@ This Worker is the trusted boundary for private media, R2 multipart uploads, sto
 
 1. Create a private R2 bucket named `loop-media` and a queue named `loop-video-jobs`; configure the Worker bindings in `wrangler.toml`. The Worker uses Wrangler's supported `[[ratelimits]]` binding. Its integer namespace ID must be unique within your Cloudflare account; change `2612161603` only if that ID is already in use.
 2. Deploy the migrations through the Supabase CLI after checking remote migration history.
-3. Configure the Worker secrets:
+3. Copy `dev.vars.example` to `.dev.vars` for local development and fill only the required local values. The example is a template; never commit `.dev.vars`.
+
+Configure the Worker secrets:
 
    ```sh
    npx wrangler secret put SUPABASE_URL
@@ -20,7 +22,7 @@ This Worker is the trusted boundary for private media, R2 multipart uploads, sto
    npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
    ```
 
-   `PLAYBACK_TOKEN_SECRET` and `PROCESSOR_SHARED_SECRET` must be random values of at least 32 characters. Configure `APP_ORIGINS` as a comma-separated list of exact browser origins (scheme and host, no paths) and `API_ORIGIN` as the deployed Worker origin. Do not use wildcard origins. Keep `PAYMENTS_ENABLED=false` until the security and provider tests in the completion report pass.
+   `PLAYBACK_TOKEN_SECRET` and `PROCESSOR_SHARED_SECRET` must be random values of at least 32 characters. Configure `APP_ORIGINS` as a comma-separated list of exact browser origins (scheme and host, no paths), `API_ORIGIN` as the deployed Worker origin, and (optionally) `BUNNY_CDN_BASE_URL` as an HTTPS CDN origin only. Do not use wildcard origins. Keep `PAYMENTS_ENABLED=false` until the security and provider tests in the completion report pass.
 4. Configure Razorpay webhooks to call `/v1/webhooks/razorpay` and subscribe to `payment.captured` and `refund.processed`.
 5. Deploy a separately secured FFmpeg processor that accepts the signed queue job, downloads the source from private R2, creates source-sized H.264/AAC HLS renditions (360p through 1080p where source quality permits) plus a bounded preview and poster, writes output under `processed/<creator-id>/<video-id>/`, then signs and posts its completion payload to the supplied callback URL. The processor checks playlist references and segment files before upload; the callback accepts only paths under that exact video prefix and checks required outputs before publishing.
 6. Set `VITE_API_BASE_URL` to the Worker URL in the frontend build. For local development, run `npx wrangler@latest dev --var APP_ORIGINS:http://localhost:5173 --var API_ORIGIN:http://127.0.0.1:8787` and use `http://127.0.0.1:8787`.
