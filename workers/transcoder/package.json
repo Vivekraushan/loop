@@ -1,0 +1,16 @@
+{
+  "name": "loop-transcoder",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/processor.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "~7.0.2"
+  }
+}
