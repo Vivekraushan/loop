@@ -27,7 +27,7 @@ This Worker is the trusted boundary for private media, R2 multipart uploads, sto
 
 The Worker currently supports JPEG, PNG, and WebP story images up to 10 MB. Video stories, processor deployment, creator payout-account onboarding, and scheduled cleanup for abandoned multipart uploads still require deployment work. Uploads are limited to three active jobs and 5 GB of reserved active upload data per user, with a 2 GB per-file maximum and 24-hour incomplete-upload expiry. Completion checks the R2 part ETags and sizes against the reserved byte count. Cloudflare's Rate Limiting API is approximate and region-local; use an account-wide strict limiter if the business requires hard global caps. Payout requests intentionally have no success-shaped stub until a verified payout destination and payout provider flow are configured.
 
-Playback currently proxies R2 media through the Worker. Bunny CDN is not configured in this source; if used, make the Worker the authenticated private origin, preserve signed media query parameters, and ensure the CDN does not cache protected responses across authorization tokens.
+Playback proxies R2 media through the Worker. Optional Bunny delivery is enabled by setting `BUNNY_CDN_BASE_URL` to an HTTPS CDN origin; the Bunny Pull Zone must use the deployed Worker as its origin, preserve the full query string (including `token`), and bypass caching for every `/v1/media/*` response. Do not expose R2 publicly. If Bunny cannot guarantee those settings, leave the variable unset. Poster delivery remains on the Worker.
 
 ## API and security notes
 
