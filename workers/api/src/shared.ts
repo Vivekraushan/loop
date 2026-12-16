@@ -68,6 +68,7 @@ export interface Env {
   PLAYBACK_TOKEN_SECRET?: string
   PROCESSOR_SHARED_SECRET?: string
   FFMPEG_PROCESSOR_URL?: string
+  BUNNY_CDN_BASE_URL?: string
   RAZORPAY_KEY_ID?: string
   RAZORPAY_KEY_SECRET?: string
   RAZORPAY_WEBHOOK_SECRET?: string
