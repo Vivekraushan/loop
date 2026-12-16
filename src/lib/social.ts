@@ -69,6 +69,14 @@ export type CreatorPayout = {
   createdAt: string
 }
 
+export type PublicCreator = {
+  id: string
+  username: string
+  displayName: string
+  avatarUrl: string
+  bio: string
+}
+
 function record(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error('The server returned an invalid response.')
@@ -315,6 +323,64 @@ export async function recordStoryView(client: SupabaseClient, storyId: string, u
   if (data) return
   const { error } = await client.from('story_views').insert({ story_id: storyId, viewer_id: userId })
   if (error && error.code !== '23505') throw new Error(`Could not record story view: ${error.message}`)
+}
+
+export async function loadPublicCreator(
+  client: SupabaseClient,
+  creatorId: string,
+): Promise<PublicCreator> {
+  const { data, error } = await client
+    .from('profiles')
+    .select('id, username, display_name, avatar_url, bio')
+    .eq('id', creatorId)
+    .maybeSingle()
+  if (error) throw new Error(`Could not load creator profile: ${error.message}`)
+  if (!data) throw new Error('This creator profile could not be found.')
+  const row = record(data)
+  return {
+    id: stringField(row, 'id'),
+    username: stringField(row, 'username'),
+    displayName: stringField(row, 'display_name', true),
+    avatarUrl: stringField(row, 'avatar_url', true),
+    bio: stringField(row, 'bio', true),
+  }
+}
+
+export async function loadWatchHistoryIds(
+  client: SupabaseClient,
+  userId: string,
+): Promise<string[]> {
+  const { data, error } = await client
+    .from('watch_history')
+    .select('video_id')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false })
+    .limit(50)
+  if (error) throw new Error(`Could not load watch history: ${error.message}`)
+  if (!Array.isArray(data)) throw new Error('The watch history response was invalid.')
+  return data
+    .map((value) => record(value))
+    .map((row) => typeof row.video_id === 'string' ? row.video_id : '')
+    .filter(Boolean)
+}
+
+export async function saveWatchHistory(
+  client: SupabaseClient,
+  userId: string,
+  videoId: string,
+  positionSeconds: number,
+  completed: boolean,
+): Promise<void> {
+  const { error } = await client
+    .from('watch_history')
+    .upsert({
+      user_id: userId,
+      video_id: videoId,
+      position_seconds: Math.max(0, Math.floor(positionSeconds)),
+      completed,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'user_id,video_id' })
+  if (error) throw new Error(`Could not save watch history: ${error.message}`)
 }
 
 export function compactCount(value: number): string {

@@ -39,12 +39,16 @@ import {
   loadFollowedCreatorIds,
   loadPublicFeed,
   loadPublicStories,
+  loadPublicCreator,
+  loadWatchHistoryIds,
   recordStoryView,
+  saveWatchHistory,
   setCreatorFollowed,
   setVideoLiked,
   setVideoSaved,
   type PublicVideo,
   type PublicStory,
+  type PublicCreator,
   type CreatorDashboardStats,
   type CreatorPayout,
   type VideoComment,
@@ -226,6 +230,7 @@ const navigation = [
   { label: 'Explore', icon: Compass },
   { label: 'Following', icon: Heart, gated: true },
   { label: 'Saved', icon: Bookmark, gated: true },
+  { label: 'History', icon: ArrowRight, gated: true },
 ]
 
 function apiBaseUrl(): string {
@@ -311,6 +316,7 @@ function VideoPlayer({
   purchasePending,
   purchased,
   signedIn,
+  onWatchPosition,
 }: {
   video: Video
   onClose: () => void
@@ -318,6 +324,7 @@ function VideoPlayer({
   purchasePending: boolean
   purchased: boolean
   signedIn: boolean
+  onWatchPosition: (positionSeconds: number, completed: boolean) => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const hlsRef = useRef<import('hls.js').default | null>(null)
@@ -328,6 +335,7 @@ function VideoPlayer({
   const [qualityLevels, setQualityLevels] = useState<Array<{ index: number; height: number }>>([])
   const [selectedQuality, setSelectedQuality] = useState('auto')
   const [playbackSpeed, setPlaybackSpeed] = useState('1')
+  const lastWatchUpdateRef = useRef(0)
 
   useEffect(() => {
     const player = videoRef.current
@@ -337,6 +345,7 @@ function VideoPlayer({
     let mediaRecoveryAttempted = false
     let hls: import('hls.js').default | null = null
     hlsRef.current = null
+    lastWatchUpdateRef.current = 0
     player.playbackRate = 1
     setPlaybackError('')
     setIsBuffering(false)
@@ -486,6 +495,18 @@ function VideoPlayer({
             setPlaybackError('')
             setIsBuffering(false)
           }}
+          onTimeUpdate={(event) => {
+            const player = event.currentTarget
+            if (player.currentTime > 0 && player.duration > 0 && player.currentTime - lastWatchUpdateRef.current >= 10) {
+              lastWatchUpdateRef.current = player.currentTime
+              onWatchPosition(player.currentTime, player.ended || player.currentTime >= player.duration - 1)
+            }
+          }}
+          onPause={(event) => {
+            const player = event.currentTarget
+            if (player.currentTime > 0) onWatchPosition(player.currentTime, false)
+          }}
+          onEnded={(event) => onWatchPosition(event.currentTarget.duration || event.currentTarget.currentTime, true)}
           onError={(event) => reportMediaElementError(event.currentTarget.error)}
         >
           Your browser does not support video playback.
@@ -652,6 +673,10 @@ function App() {
   const [creatorDashboardError, setCreatorDashboardError] = useState('')
   const [creatorDashboardStats, setCreatorDashboardStats] = useState<CreatorDashboardStats | null>(null)
   const [creatorPayouts, setCreatorPayouts] = useState<CreatorPayout[]>([])
+  const [watchHistoryIds, setWatchHistoryIds] = useState<Set<string>>(new Set())
+  const [publicCreator, setPublicCreator] = useState<PublicCreator | null>(null)
+  const [publicCreatorStatus, setPublicCreatorStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  const [publicCreatorError, setPublicCreatorError] = useState('')
   const sessionUserIdRef = useRef<string | null>(null)
   const serverSearchRef = useRef(serverSearch)
   const uploadAbortControllerRef = useRef<AbortController | null>(null)
@@ -829,6 +854,24 @@ function App() {
   }, [session?.user.id])
 
   useEffect(() => {
+    const client = supabase
+    const userId = session?.user.id
+    if (!client || !userId) {
+      setWatchHistoryIds(new Set())
+      return
+    }
+    let active = true
+    void loadWatchHistoryIds(client, userId).then((videoIds) => {
+      if (active) setWatchHistoryIds(new Set(videoIds))
+    }).catch((error: unknown) => {
+      if (active) setToast(error instanceof Error ? error.message : 'Could not load watch history.')
+    })
+    return () => {
+      active = false
+    }
+  }, [session?.user.id])
+
+  useEffect(() => {
     serverSearchRef.current = serverSearch
   }, [serverSearch])
 
@@ -848,6 +891,7 @@ function App() {
         setAuthOpen(false)
         setActiveStory(null)
         setActiveVideo(null)
+        setPublicCreatorStatus('idle')
         commentsRequestRef.current += 1
         setActiveCommentsVideo(null)
         setMenuOpen(false)
@@ -870,13 +914,35 @@ function App() {
           ? Boolean(video.creatorId && followingIds.has(video.creatorId))
           : activeNav === 'Saved'
             ? Boolean(video.savedByMe)
-            : true
+            : activeNav === 'History'
+              ? watchHistoryIds.has(video.id)
+              : true
       const matchesSearch =
         !query ||
         `${video.title} ${video.creator} ${video.description} ${video.tag}`.toLowerCase().includes(query)
       return matchesFilter && matchesCategory && matchesNavigation && matchesSearch
     })
-  }, [activeCategory, activeFilter, activeNav, feedVideos, followingIds, search])
+  }, [activeCategory, activeFilter, activeNav, feedVideos, followingIds, search, watchHistoryIds])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const links: HTMLLinkElement[] = []
+    for (const video of filteredVideos.slice(0, 4)) {
+      if (!video.thumbnail) continue
+      const existing = [...document.querySelectorAll('link[rel="preload"][as="image"]')]
+        .some((link) => (link as HTMLLinkElement).href === video.thumbnail)
+      if (existing) continue
+      const link = document.createElement('link')
+      link.rel = 'preload'
+      link.as = 'image'
+      link.href = video.thumbnail
+      document.head.appendChild(link)
+      links.push(link)
+    }
+    return () => {
+      links.forEach((link) => link.remove())
+    }
+  }, [filteredVideos])
 
   const categoryOptions = useMemo(
     () => [...new Set(feedVideos.map((video) => video.tag).filter(Boolean))].sort(),
@@ -1075,6 +1141,30 @@ function App() {
       setToast(error instanceof Error ? error.message : 'Could not update follow.')
     } finally {
       setActionPending(key, false)
+    }
+  }
+
+  async function openPublicCreator(creatorId: string | undefined) {
+    if (!creatorId || !supabase) return
+    setPublicCreator(null)
+    setPublicCreatorError('')
+    setPublicCreatorStatus('loading')
+    try {
+      setPublicCreator(await loadPublicCreator(supabase, creatorId))
+      setPublicCreatorStatus('ready')
+    } catch (error: unknown) {
+      setPublicCreatorError(error instanceof Error ? error.message : 'Could not load creator profile.')
+      setPublicCreatorStatus('error')
+    }
+  }
+
+  async function handleWatchPosition(video: Video, positionSeconds: number, completed: boolean) {
+    if (!session?.user.id || !supabase || video.isDemo) return
+    setWatchHistoryIds((current) => new Set(current).add(video.id))
+    try {
+      await saveWatchHistory(supabase, session.user.id, video.id, positionSeconds, completed)
+    } catch (error: unknown) {
+      setToast(error instanceof Error ? error.message : 'Could not save watch history.')
     }
   }
 
@@ -2085,9 +2175,22 @@ function App() {
                     </button>
                     <div className="video-card-body">
                       <div className="video-creator">
-                        <Avatar src={video.avatar} name={video.creator} />
+                        <button
+                          type="button"
+                          className="creator-profile-link"
+                          onClick={() => void openPublicCreator(video.creatorId)}
+                          aria-label={`View ${video.creator}'s profile`}
+                        >
+                          <Avatar src={video.avatar} name={video.creator} />
+                        </button>
                         <div className="creator-details">
-                          <span className="creator-name">{video.creator}{video.verified && <Check size={12} className="verified-check" />}</span>
+                          <button
+                            type="button"
+                            className="creator-name creator-profile-link"
+                            onClick={() => void openPublicCreator(video.creatorId)}
+                          >
+                            {video.creator}{video.verified && <Check size={12} className="verified-check" />}
+                          </button>
                           <span className="creator-meta">{video.handle} <span>·</span> {video.createdAt ? new Date(video.createdAt).toLocaleDateString() : index === 0 ? '2 hours ago' : 'Yesterday'}</span>
                         </div>
                         {!video.isDemo && video.creatorId !== session?.user.id && (
@@ -2507,6 +2610,45 @@ function App() {
         </div>
       )}
 
+      {publicCreatorStatus !== 'idle' && (
+        <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && setPublicCreatorStatus('idle')}>
+          <section className="auth-modal creator-profile-modal" role="dialog" aria-modal="true" aria-labelledby="creator-profile-title">
+            <button className="modal-close" type="button" onClick={() => setPublicCreatorStatus('idle')} aria-label="Close creator profile"><X size={19} /></button>
+            {publicCreatorStatus === 'loading' && <p className="comments-state">Loading creator…</p>}
+            {publicCreatorStatus === 'error' && <p className="auth-message auth-message-error" role="alert">{publicCreatorError}</p>}
+            {publicCreatorStatus === 'ready' && publicCreator && (
+              <>
+                <Avatar src={publicCreator.avatarUrl} name={publicCreator.displayName || publicCreator.username} size="large" />
+                <span className="auth-kicker">CREATOR PROFILE</span>
+                <h2 id="creator-profile-title">{publicCreator.displayName || publicCreator.username}</h2>
+                <p className="creator-profile-username">@{publicCreator.username}</p>
+                {publicCreator.bio && <p className="creator-profile-bio">{publicCreator.bio}</p>}
+                {publicCreator.id !== session?.user.id && (
+                  <button
+                    type="button"
+                    className="button button-dark creator-profile-follow"
+                    onClick={() => {
+                      const video = feedVideos.find((item) => item.creatorId === publicCreator.id)
+                      if (video) void handleToggleFollow(video)
+                    }}
+                  >
+                    {followingIds.has(publicCreator.id) ? 'Following' : 'Follow'}
+                  </button>
+                )}
+                <div className="creator-profile-videos">
+                  {feedVideos.filter((video) => video.creatorId === publicCreator.id).slice(0, 4).map((video) => (
+                    <button type="button" key={video.id} onClick={() => { setPublicCreatorStatus('idle'); setActiveVideo(video) }}>
+                      {video.thumbnail && <img src={video.thumbnail} alt="" />}
+                      <span>{video.title}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
       {activeCommentsVideo && (
         <div className="overlay comments-overlay" onMouseDown={(event) => event.target === event.currentTarget && closeComments()}>
           <section className="comments-modal" role="dialog" aria-modal="true" aria-labelledby="comments-title">
@@ -2654,6 +2796,7 @@ function App() {
           purchasePending={purchasePendingId === activeVideo.id}
           purchased={Boolean(activeVideo.purchasedByMe || purchasedVideoIds.has(activeVideo.id))}
           signedIn={signedIn}
+          onWatchPosition={(positionSeconds, completed) => void handleWatchPosition(activeVideo, positionSeconds, completed)}
         />
       )}
 

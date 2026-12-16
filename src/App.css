@@ -862,6 +862,71 @@
   gap: 4px;
 }
 
+button.creator-profile-link,
+.creator-profile-link {
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
+.creator-profile-modal {
+  max-width: 520px;
+  text-align: left;
+}
+
+.creator-profile-modal > .avatar {
+  margin-bottom: 14px;
+}
+
+.creator-profile-username {
+  color: #858681;
+  margin: 4px 0 10px;
+}
+
+.creator-profile-bio {
+  color: #555750;
+  line-height: 1.55;
+  margin: 0 0 14px;
+}
+
+.creator-profile-follow {
+  min-height: 38px;
+  padding: 0 18px;
+}
+
+.creator-profile-videos {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 18px;
+}
+
+.creator-profile-videos button {
+  background: #f6f6f2;
+  border: 0;
+  border-radius: 10px;
+  color: #363731;
+  cursor: pointer;
+  display: grid;
+  gap: 7px;
+  padding: 7px;
+  text-align: left;
+}
+
+.creator-profile-videos img {
+  aspect-ratio: 16 / 9;
+  border-radius: 7px;
+  object-fit: cover;
+  width: 100%;
+}
+
+.creator-profile-videos span {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .verified-check {
   background: #709bda;
   border-radius: 50%;

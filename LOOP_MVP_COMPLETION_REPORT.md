@@ -46,7 +46,7 @@
 
 ## Remaining product work
 
-Public creator profile pages, video story creation, feed viewport autoplay/preloading, uploaded custom thumbnails, watch-history UI/data integration, scheduled orphaned multipart cleanup, Bunny delivery, payout onboarding/transfers, and moderation tooling remain incomplete. Responsive styling exists but mobile-device testing has not been performed.
+Public creator profile dialogs, watch-history persistence/navigation, and feed thumbnail preloading are now implemented locally. Video story creation remains connected to the existing Worker/upload flow but requires live verification. Feed viewport autoplay, uploaded custom thumbnails, scheduled orphaned multipart cleanup, Bunny delivery, payout onboarding/transfers, and moderation tooling remain incomplete. Responsive styling exists but mobile-device testing has not been performed.
 
 ## Git and manual actions
 
