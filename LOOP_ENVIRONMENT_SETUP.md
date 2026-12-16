@@ -36,7 +36,7 @@ Bindings in `workers/api/wrangler.toml`: private R2 bucket `loop-media`, queue `
 
 ## Bunny CDN (optional protected-media delivery)
 
-Set the Worker variable `BUNNY_CDN_BASE_URL` to the HTTPS CDN hostname only, for example `https://media.example.com` (no path, query, or credentials). The Worker rewrites HLS manifests and returns signed media URLs on that hostname. The Bunny Pull Zone origin must point to the deployed Loop API Worker, preserving the full request path and query string.
+Set the Worker variable `BUNNY_CDN_BASE_URL` to the HTTPS CDN hostname only, for example `https://media.example.com` (no path, query, or credentials). Configure it in the Cloudflare Worker environment as a non-`VITE_` variable (or use `npx wrangler secret put BUNNY_CDN_BASE_URL` if you prefer secret storage). The Worker rewrites HLS manifests and returns signed media URLs on that hostname. The Bunny Pull Zone origin must point to the deployed Loop API Worker, preserving the full request path and query string.
 
 **Security-critical Bunny settings:** disable caching for all `/v1/media/*` responses (including manifests and segments), forward the `token` query parameter unchanged, do not strip query strings, and do not enable token-auth rules that conflict with Loop's HMAC token. Never configure the R2 bucket as a public origin. Test that a token for one user cannot be reused after entitlement revocation and that cache hits cannot cross users. If these controls cannot be guaranteed, leave `BUNNY_CDN_BASE_URL` unset and use the Worker proxy directly.
 
@@ -48,4 +48,4 @@ The container requires `PROCESSOR_SHARED_SECRET`, `API_CALLBACK_ORIGIN`, `R2_ACC
 
 ## Unavailable integration configuration
 
-No production Worker URL/domain, Cloudflare account secrets, FFmpeg runtime, Bunny zone/domain, Razorpay test/live credentials, payout provider, or linked Supabase CLI session was available for verification. Bunny and payout variables are not integrated yet; do not add guessed variables as if they were working configuration.
+No production Worker URL/domain, Cloudflare account secrets, FFmpeg runtime, Bunny zone/domain, Razorpay test/live credentials, payout provider, or linked Supabase CLI session was available for verification. Bunny hostname routing is now supported in code, but the Bunny Pull Zone and cache isolation have not been configured or tested. Payout onboarding/transfers remain unimplemented.
