@@ -66,8 +66,20 @@ docker build -t loop-transcoder D:\Web\workers\transcoder
 
 Provide the processor with `PROCESSOR_SHARED_SECRET`, `API_CALLBACK_ORIGIN`, `R2_ACCOUNT_ID`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `PORT`, and `MAX_CONCURRENT_JOBS`. Use a least-privilege R2 key. Verify 360p/480p/720p/1080p outputs only where source resolution permits, segment integrity, preview duration, and failure callbacks. Docker/FFmpeg are not installed in the current environment, so this remains unverified.
 
-## 4. Frontend and external providers
+## 4. Optional Bunny CDN
+
+Bunny is an optional signed-media delivery hostname, not a public R2 origin.
+
+1. Create a Bunny Pull Zone whose origin is the deployed Loop API Worker origin. Never use the R2 public development URL or bucket as the origin.
+2. Configure the Pull Zone to forward the full request path and query string unchanged, especially the `token` query parameter.
+3. Disable caching for every `/v1/media/*` request, including playlists and segments. Do not strip query strings or apply a second token-auth mechanism that conflicts with Loop's HMAC token.
+4. Set Worker variable `BUNNY_CDN_BASE_URL=https://<your-cdn-hostname>` (HTTPS origin only; no path, query, or credentials). The Worker then returns signed HLS URLs using that hostname.
+5. Test the same URL from separate sessions, entitlement revocation, token expiry, and cache bypass. If the CDN cannot guarantee no shared caching, unset the variable and use direct Worker delivery.
+
+This integration changes the hostname in signed playback URLs only. It does not create the Bunny zone or verify its settings.
+
+## 5. Frontend and external providers
 
 Build the frontend with `VITE_SUPABASE_URL`, the public anon/publishable `VITE_SUPABASE_ANON_KEY`, and `VITE_API_BASE_URL` set to the deployed Worker URL. These are public client configuration only; never use service-role or provider secrets in `VITE_` variables.
 
-Configure Supabase OTP email templates/redirect URLs and test guest/authenticated flows. Razorpay webhooks should call `/v1/webhooks/razorpay`; keep payments disabled until capture, duplicate, refund, and exclusive-media tests pass. Bunny delivery and creator payouts are not implemented; do not make R2 public to substitute for them.
+Configure Supabase OTP email templates/redirect URLs and test guest/authenticated flows. Razorpay webhooks should call `/v1/webhooks/razorpay`; keep payments disabled until capture, duplicate, refund, and exclusive-media tests pass. Creator payout onboarding/transfers are not implemented; do not make R2 public to substitute for them.
