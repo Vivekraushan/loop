@@ -6,7 +6,9 @@ This Worker is the trusted boundary for private media, R2 multipart uploads, sto
 
 1. Create a private R2 bucket named `loop-media` and a queue named `loop-video-jobs`; configure the Worker bindings in `wrangler.toml`. The Worker uses Wrangler's supported `[[ratelimits]]` binding. Its integer namespace ID must be unique within your Cloudflare account; change `2612161603` only if that ID is already in use.
 2. Deploy the migrations through the Supabase CLI after checking remote migration history.
-3. Configure the Worker secrets:
+3. Copy `dev.vars.example` to `.dev.vars` for local development and fill only the required local values. The example is a template; never commit `.dev.vars`.
+
+Configure the Worker secrets:
 
    ```sh
    npx wrangler secret put SUPABASE_URL
@@ -20,14 +22,14 @@ This Worker is the trusted boundary for private media, R2 multipart uploads, sto
    npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
    ```
 
-   `PLAYBACK_TOKEN_SECRET` and `PROCESSOR_SHARED_SECRET` must be random values of at least 32 characters. Configure `APP_ORIGINS` as a comma-separated list of exact browser origins (scheme and host, no paths) and `API_ORIGIN` as the deployed Worker origin. Do not use wildcard origins. Keep `PAYMENTS_ENABLED=false` until the security and provider tests in the completion report pass.
+   `PLAYBACK_TOKEN_SECRET` and `PROCESSOR_SHARED_SECRET` must be random values of at least 32 characters. Configure `APP_ORIGINS` as a comma-separated list of exact browser origins (scheme and host, no paths), `API_ORIGIN` as the deployed Worker origin, and (optionally) `BUNNY_CDN_BASE_URL` as an HTTPS CDN origin only. Do not use wildcard origins. Keep `PAYMENTS_ENABLED=false` until the security and provider tests in the completion report pass.
 4. Configure Razorpay webhooks to call `/v1/webhooks/razorpay` and subscribe to `payment.captured` and `refund.processed`.
 5. Deploy a separately secured FFmpeg processor that accepts the signed queue job, downloads the source from private R2, creates source-sized H.264/AAC HLS renditions (360p through 1080p where source quality permits) plus a bounded preview and poster, writes output under `processed/<creator-id>/<video-id>/`, then signs and posts its completion payload to the supplied callback URL. The processor checks playlist references and segment files before upload; the callback accepts only paths under that exact video prefix and checks required outputs before publishing.
 6. Set `VITE_API_BASE_URL` to the Worker URL in the frontend build. For local development, run `npx wrangler@latest dev --var APP_ORIGINS:http://localhost:5173 --var API_ORIGIN:http://127.0.0.1:8787` and use `http://127.0.0.1:8787`.
 
 The Worker currently supports JPEG, PNG, and WebP story images up to 10 MB. Video stories, processor deployment, creator payout-account onboarding, and scheduled cleanup for abandoned multipart uploads still require deployment work. Uploads are limited to three active jobs and 5 GB of reserved active upload data per user, with a 2 GB per-file maximum and 24-hour incomplete-upload expiry. Completion checks the R2 part ETags and sizes against the reserved byte count. Cloudflare's Rate Limiting API is approximate and region-local; use an account-wide strict limiter if the business requires hard global caps. Payout requests intentionally have no success-shaped stub until a verified payout destination and payout provider flow are configured.
 
-Playback currently proxies R2 media through the Worker. Bunny CDN is not configured in this source; if used, make the Worker the authenticated private origin, preserve signed media query parameters, and ensure the CDN does not cache protected responses across authorization tokens.
+Playback proxies R2 media through the Worker. Optional Bunny delivery is enabled by setting `BUNNY_CDN_BASE_URL` to an HTTPS CDN origin; the Bunny Pull Zone must use the deployed Worker as its origin, preserve the full query string (including `token`), and bypass caching for every `/v1/media/*` response. Do not expose R2 publicly. If Bunny cannot guarantee those settings, leave the variable unset. Poster delivery remains on the Worker.
 
 ## API and security notes
 

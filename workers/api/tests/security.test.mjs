@@ -6,7 +6,7 @@ import {
   paymentsEnabled,
   playbackModeForViewer,
 } from '../src/media-authorization.ts'
-import { allowedOrigins, headersForCors } from '../src/shared.ts'
+import { allowedOrigins, headersForCors, playbackDeliveryBaseUrl } from '../src/shared.ts'
 
 const creator = 'creator-id'
 const buyer = 'buyer-id'
@@ -66,4 +66,24 @@ test('multipart completion requires exact R2 part confirmations and reserved byt
   assert.equal(multipartPartsMatchReservation([first, last], [{ ...supplied[0], etag: 'wrong' }, supplied[1]], total), false)
   assert.equal(multipartPartsMatchReservation([{ ...first, size: 1024 }, last], supplied, 2048), false)
   assert.equal(multipartPartsMatchReservation([{ ...first, size: 101 * 1024 * 1024 }, last], supplied, total), false)
+})
+
+test('Bunny delivery base accepts only an HTTPS origin and falls back to the Worker', () => {
+  assert.equal(
+    playbackDeliveryBaseUrl('https://api.loop.test/v1/playback').origin,
+    'https://api.loop.test',
+  )
+  assert.equal(
+    playbackDeliveryBaseUrl('https://api.loop.test/v1/playback', 'https://media.loop.test').origin,
+    'https://media.loop.test',
+  )
+  for (const invalid of [
+    'http://media.loop.test',
+    'https://user:pass@media.loop.test',
+    'https://media.loop.test/path',
+    'https://media.loop.test/?token=bad',
+    'not-a-url',
+  ]) {
+    assert.throws(() => playbackDeliveryBaseUrl('https://api.loop.test', invalid))
+  }
 })

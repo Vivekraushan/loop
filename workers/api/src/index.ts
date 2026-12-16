@@ -14,6 +14,7 @@ import {
   requestJson,
   requiredEnv,
   requiredString,
+  playbackDeliveryBaseUrl,
   uuid,
   type Env,
   type QueueBatch,
@@ -257,14 +258,19 @@ function resolvePlaylistPath(currentPath: string, uri: string): string {
   return normalizeRelativePath([...base, cleanUri].filter(Boolean).join('/'))
 }
 
+function playbackDeliveryBase(request: Request, env: Env): URL {
+  return playbackDeliveryBaseUrl(request.url, env.BUNNY_CDN_BASE_URL)
+}
+
 function playlistMediaUrl(
   request: Request,
+  env: Env,
   videoId: string,
   mode: PlaybackClaims['mode'],
   path: string,
   token: string,
 ): string {
-  const url = new URL(request.url)
+  const url = playbackDeliveryBase(request, env)
   url.pathname = `/v1/media/${encodeURIComponent(videoId)}/${mode}/${encodePath(path)}`
   url.search = `?token=${encodeURIComponent(token)}`
   return url.href
@@ -273,6 +279,7 @@ function playlistMediaUrl(
 function rewritePlaylist(
   content: string,
   request: Request,
+  env: Env,
   claims: PlaybackClaims,
   token: string,
   currentPath: string,
@@ -282,11 +289,12 @@ function rewritePlaylist(
     if (line.startsWith('#')) {
       return line.replace(/URI="([^"]+)"/g, (_match, uri: string) => {
         const path = resolvePlaylistPath(currentPath, uri)
-        return `URI="${playlistMediaUrl(request, claims.videoId, claims.mode, path, token)}"`
+        return `URI="${playlistMediaUrl(request, env, claims.videoId, claims.mode, path, token)}"`
       })
     }
     return playlistMediaUrl(
       request,
+      env,
       claims.videoId,
       claims.mode,
       resolvePlaylistPath(currentPath, line.trim()),
@@ -328,10 +336,9 @@ async function getPlayback(request: Request, env: Env, videoId: string): Promise
   })
   const manifestPath = rootKey.split('/').pop()
   if (!manifestPath) throw new ApiError('The video stream is unavailable.', 404, 'media_not_found')
-  const manifestUrl = new URL(
-    `/v1/media/${encodeURIComponent(video.id)}/${mode}/${encodePath(manifestPath)}?token=${encodeURIComponent(token)}`,
-    request.url,
-  )
+  const manifestUrl = playbackDeliveryBase(request, env)
+  manifestUrl.pathname = `/v1/media/${encodeURIComponent(video.id)}/${mode}/${encodePath(manifestPath)}`
+  manifestUrl.search = `?token=${encodeURIComponent(token)}`
   return jsonResponse(request, env, 200, {
     manifestUrl: manifestUrl.href,
     expiresInSeconds: 600,
@@ -400,7 +407,7 @@ async function getMediaAsset(
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
   if (contentType.includes('mpegurl')) {
     const text = await new Response(object.body).text()
-    const rewritten = rewritePlaylist(text, request, claims, token, relativePath)
+    const rewritten = rewritePlaylist(text, request, env, claims, token, relativePath)
     return new Response(rewritten, { status: 200, headers })
   }
   return new Response(object.body, { status: 200, headers })

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "chore/**", "fix/**", "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:security
+      - run: npm run build
+      - run: npx tsc -p workers/api/tsconfig.json
+
+  transcoder:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: workers/transcoder
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: workers/transcoder/package-lock.json
+      - run: npm ci
+      - run: npm run build

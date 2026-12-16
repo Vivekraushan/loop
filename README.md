@@ -5,8 +5,9 @@ Loop is a React + TypeScript social-video MVP. It supports public browsing, priv
 ## Local setup
 
 1. Copy `.env.example` to `.env.local`; set `VITE_SUPABASE_URL` and the public anon/publishable key. The API URL defaults to Wrangler's local `http://127.0.0.1:8787`.
-2. Start the frontend with `npm install` and `npm run dev`.
-3. In `workers/api`, start Wrangler with:
+2. Copy `workers/api/dev.vars.example` to `workers/api/.dev.vars` and fill the local Supabase server values and random signing secrets. Never commit `.dev.vars` or use secrets in `VITE_` variables.
+3. Start the frontend with `npm ci` and `npm run dev`.
+4. In `workers/api`, start Wrangler with:
 
    ```sh
    npx wrangler@latest dev --var APP_ORIGINS:http://localhost:5173 --var API_ORIGIN:http://127.0.0.1:8787
@@ -22,7 +23,7 @@ The configured project reference is `clrxgvadyrlasyibtpdo`. The Supabase CLI is 
 
 - Uploads use server-generated R2 keys and multipart transfers; server-side quotas and completed object sizes are checked. The processor emits H.264/AAC HLS renditions, a bounded preview, and a poster.
 - R2 playback is proxied through the Worker. Exclusive playback checks the current entitlement for each media request. Payment orders and verification are disabled by default (`PAYMENTS_ENABLED=false`) until production authorization and provider tests pass.
-- Bunny CDN delivery and creator payout onboarding/transfers are not implemented. Do not expose R2 objects publicly or enable paid content as a workaround.
+- Optional Bunny CDN hostname routing is supported through `BUNNY_CDN_BASE_URL`; configure the Worker as its private origin and bypass caching for all signed `/v1/media/*` requests. See [environment setup](./LOOP_ENVIRONMENT_SETUP.md). Creator payout onboarding/transfers remain unimplemented. Do not expose R2 objects publicly or enable paid content as a workaround.
 
 See [LOOP_MVP_COMPLETION_REPORT.md](./LOOP_MVP_COMPLETION_REPORT.md), [LOOP_SECURITY_AUDIT.md](./LOOP_SECURITY_AUDIT.md), [LOOP_ENVIRONMENT_SETUP.md](./LOOP_ENVIRONMENT_SETUP.md), and [LOOP_MANUAL_TESTING_CHECKLIST.md](./LOOP_MANUAL_TESTING_CHECKLIST.md).
 

@@ -68,6 +68,7 @@ export interface Env {
   PLAYBACK_TOKEN_SECRET?: string
   PROCESSOR_SHARED_SECRET?: string
   FFMPEG_PROCESSOR_URL?: string
+  BUNNY_CDN_BASE_URL?: string
   RAZORPAY_KEY_ID?: string
   RAZORPAY_KEY_SECRET?: string
   RAZORPAY_WEBHOOK_SECRET?: string
@@ -76,6 +77,27 @@ export interface Env {
   MEDIA?: R2Bucket
   VIDEO_JOBS?: QueueBinding
   RATE_LIMITER?: RateLimitBinding
+}
+
+export function playbackDeliveryBaseUrl(requestUrl: string, configured?: string): URL {
+  if (!configured?.trim()) return new URL(requestUrl)
+  let cdn: URL
+  try {
+    cdn = new URL(configured.trim())
+  } catch {
+    throw new ApiError('Bunny CDN base URL is invalid.', 503, 'cdn_misconfigured')
+  }
+  if (
+    cdn.protocol !== 'https:' ||
+    cdn.username ||
+    cdn.password ||
+    cdn.search ||
+    cdn.hash ||
+    (cdn.pathname !== '/' && cdn.pathname !== '')
+  ) {
+    throw new ApiError('BUNNY_CDN_BASE_URL must be an HTTPS origin without a path or credentials.', 503, 'cdn_misconfigured')
+  }
+  return cdn
 }
 
 export class ApiError extends Error {
