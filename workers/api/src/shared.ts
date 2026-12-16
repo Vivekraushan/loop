@@ -79,6 +79,27 @@ export interface Env {
   RATE_LIMITER?: RateLimitBinding
 }
 
+export function playbackDeliveryBaseUrl(requestUrl: string, configured?: string): URL {
+  if (!configured?.trim()) return new URL(requestUrl)
+  let cdn: URL
+  try {
+    cdn = new URL(configured.trim())
+  } catch {
+    throw new ApiError('Bunny CDN base URL is invalid.', 503, 'cdn_misconfigured')
+  }
+  if (
+    cdn.protocol !== 'https:' ||
+    cdn.username ||
+    cdn.password ||
+    cdn.search ||
+    cdn.hash ||
+    (cdn.pathname !== '/' && cdn.pathname !== '')
+  ) {
+    throw new ApiError('BUNNY_CDN_BASE_URL must be an HTTPS origin without a path or credentials.', 503, 'cdn_misconfigured')
+  }
+  return cdn
+}
+
 export class ApiError extends Error {
   readonly status: number
   readonly code: string
