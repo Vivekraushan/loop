@@ -5,8 +5,9 @@ Loop is a React + TypeScript social-video MVP. It supports public browsing, priv
 ## Local setup
 
 1. Copy `.env.example` to `.env.local`; set `VITE_SUPABASE_URL` and the public anon/publishable key. The API URL defaults to Wrangler's local `http://127.0.0.1:8787`.
-2. Start the frontend with `npm install` and `npm run dev`.
-3. In `workers/api`, start Wrangler with:
+2. Copy `workers/api/dev.vars.example` to `workers/api/.dev.vars` and fill the local Supabase server values and random signing secrets. Never commit `.dev.vars` or use secrets in `VITE_` variables.
+3. Start the frontend with `npm ci` and `npm run dev`.
+4. In `workers/api`, start Wrangler with:
 
    ```sh
    npx wrangler@latest dev --var APP_ORIGINS:http://localhost:5173 --var API_ORIGIN:http://127.0.0.1:8787
