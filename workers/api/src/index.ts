@@ -14,6 +14,7 @@ import {
   requestJson,
   requiredEnv,
   requiredString,
+  playbackDeliveryBaseUrl,
   uuid,
   type Env,
   type QueueBatch,
@@ -258,25 +259,7 @@ function resolvePlaylistPath(currentPath: string, uri: string): string {
 }
 
 function playbackDeliveryBase(request: Request, env: Env): URL {
-  const configured = env.BUNNY_CDN_BASE_URL?.trim()
-  if (!configured) return new URL(request.url)
-  let cdn: URL
-  try {
-    cdn = new URL(configured)
-  } catch {
-    throw new ApiError('Bunny CDN base URL is invalid.', 503, 'cdn_misconfigured')
-  }
-  if (
-    cdn.protocol !== 'https:' ||
-    cdn.username ||
-    cdn.password ||
-    cdn.search ||
-    cdn.hash ||
-    (cdn.pathname !== '/' && cdn.pathname !== '')
-  ) {
-    throw new ApiError('BUNNY_CDN_BASE_URL must be an HTTPS origin without a path or credentials.', 503, 'cdn_misconfigured')
-  }
-  return cdn
+  return playbackDeliveryBaseUrl(request.url, env.BUNNY_CDN_BASE_URL)
 }
 
 function playlistMediaUrl(
