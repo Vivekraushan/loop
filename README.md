@@ -22,7 +22,7 @@ The configured project reference is `clrxgvadyrlasyibtpdo`. The Supabase CLI is 
 
 - Uploads use server-generated R2 keys and multipart transfers; server-side quotas and completed object sizes are checked. The processor emits H.264/AAC HLS renditions, a bounded preview, and a poster.
 - R2 playback is proxied through the Worker. Exclusive playback checks the current entitlement for each media request. Payment orders and verification are disabled by default (`PAYMENTS_ENABLED=false`) until production authorization and provider tests pass.
-- Bunny CDN delivery and creator payout onboarding/transfers are not implemented. Do not expose R2 objects publicly or enable paid content as a workaround.
+- Optional Bunny CDN hostname routing is supported through `BUNNY_CDN_BASE_URL`; configure the Worker as its private origin and bypass caching for all signed `/v1/media/*` requests. See [environment setup](./LOOP_ENVIRONMENT_SETUP.md). Creator payout onboarding/transfers remain unimplemented. Do not expose R2 objects publicly or enable paid content as a workaround.
 
 See [LOOP_MVP_COMPLETION_REPORT.md](./LOOP_MVP_COMPLETION_REPORT.md), [LOOP_SECURITY_AUDIT.md](./LOOP_SECURITY_AUDIT.md), [LOOP_ENVIRONMENT_SETUP.md](./LOOP_ENVIRONMENT_SETUP.md), and [LOOP_MANUAL_TESTING_CHECKLIST.md](./LOOP_MANUAL_TESTING_CHECKLIST.md).
 
