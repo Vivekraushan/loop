@@ -27,4 +27,4 @@
 
 ## Automated local tests
 
-`npm run test:security` passed six checks covering guest public access, exclusive preview/full policy, purchaser/creator access, payment default-off, exact-origin CORS, and multipart part/size validation. These are unit tests and do not establish end-to-end authorization or database isolation.
+`npm run test:security` covers guest public access, exclusive preview/full policy, purchaser/creator access, payment default-off, exact-origin CORS, multipart part/size validation, and Bunny HTTPS-origin validation. Run the suite in CI; passing unit tests do not establish end-to-end authorization or database isolation. These are unit tests and do not establish end-to-end authorization or database isolation.
