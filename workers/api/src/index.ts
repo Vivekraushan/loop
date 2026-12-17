@@ -636,8 +636,9 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
     throw new ApiError('Preview length must be between 1 second and 2 minutes.')
   }
   if (category.length < 1 || category.length > 48) throw new ApiError('Category must be between 1 and 48 characters.')
-  if (typeof totalBytes !== 'number' || !Number.isInteger(totalBytes) || totalBytes < 1 || totalBytes > 2 * 1024 * 1024 * 1024) {
-    throw new ApiError('Video must be no larger than 2 GB.')
+  const MAX_VIDEO_UPLOAD_BYTES = 500 * 1024 * 1024
+  if (typeof totalBytes !== 'number' || !Number.isSafeInteger(totalBytes) || totalBytes < 1 || totalBytes > MAX_VIDEO_UPLOAD_BYTES) {
+    throw new ApiError('Video must be no larger than 500 MB.', 413, 'payload_too_large')
   }
   const acceptedTypes = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska'])
   if (typeof contentType !== 'string' || !acceptedTypes.has(contentType.toLowerCase())) {
