@@ -875,6 +875,18 @@ async function dispatchVideoJob(message: QueueMessage, env: Env): Promise<void> 
   }
 }
 
+async function deleteR2Prefix(env: Env, prefix: string): Promise<void> {
+  const bucket = mediaBucket(env)
+  let cursor: string | undefined
+  do {
+    const page = await bucket.list({ prefix, cursor, limit: 1000 })
+    if (page.objects.length > 0) {
+      await bucket.delete(page.objects.map((object) => object.key))
+    }
+    cursor = page.truncated ? page.cursor : undefined
+  } while (cursor)
+}
+
 async function completeProcessorJob(request: Request, env: Env, jobId: string): Promise<Response> {
   const secret = requiredEnv(env.PROCESSOR_SHARED_SECRET, 'PROCESSOR_SHARED_SECRET')
   const body = await request.text()
@@ -924,6 +936,16 @@ async function completeProcessorJob(request: Request, env: Env, jobId: string): 
       headers: { Prefer: 'return=minimal' },
       body: JSON.stringify({ status: 'failed', error_code: errorCode, completed_at: new Date().toISOString() }),
     })
+
+    // A terminally failed job will not be retried. Remove its source and any
+    // partially uploaded renditions so failed transcodes cannot accumulate in R2.
+    try {
+      await deleteR2Prefix(env, `processed/${video.creator_id}/${video.id}/`)
+      await mediaBucket(env).delete(upload.source_key)
+    } catch (cleanupError) {
+      console.error('Failed to clean terminal video processing artifacts', jobId,
+        cleanupError instanceof Error ? cleanupError.name : 'unknown')
+    }
     return jsonResponse(request, env, 200, { accepted: true })
   }
 
