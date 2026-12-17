@@ -386,12 +386,13 @@ async function processJob(job: VideoJob): Promise<void> {
     const sourcePath = join(temporaryDirectory, 'source')
     const response = await s3.send(new GetObjectCommand({ Bucket: bucketName, Key: job.sourceKey }))
     if (!response.Body || !('pipe' in response.Body)) throw new Error('Source object is not a readable stream')
-    if (typeof response.ContentLength === 'number' && response.ContentLength > 2 * 1024 * 1024 * 1024) {
-      throw new Error('Source object exceeds the upload limit')
+    const MAX_SOURCE_BYTES = 500 * 1024 * 1024
+    if (typeof response.ContentLength === 'number' && response.ContentLength > MAX_SOURCE_BYTES) {
+      throw new Error('Source object exceeds the 500 MB upload limit')
     }
     await pipeline(response.Body as Readable, createWriteStream(sourcePath))
     const sourceStats = await stat(sourcePath)
-    if (sourceStats.size < 1 || sourceStats.size > 2 * 1024 * 1024 * 1024) throw new Error('Invalid source object size')
+    if (sourceStats.size < 1 || sourceStats.size > MAX_SOURCE_BYTES) throw new Error('Invalid source object size')
 
     const { durationSeconds, width, height } = await inspectVideo(sourcePath, job.metadata.format)
     const fullDirectory = join(temporaryDirectory, 'full')
