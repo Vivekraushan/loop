@@ -590,8 +590,10 @@ async function enforceUploadQuota(env: Env, userId: string, requestedBytes: numb
     }
     return total + row.total_bytes
   }, 0)
-  if (activeBytes + requestedBytes > 5 * 1024 * 1024 * 1024) {
-    throw new ApiError('Active uploads cannot reserve more than 5 GB at a time.', 429, 'upload_quota_exceeded')
+  // Three active uploads at the 500 MB per-file ceiling reserve at most 1.5 GB.
+  const MAX_ACTIVE_UPLOAD_BYTES = 3 * 500 * 1024 * 1024
+  if (activeBytes + requestedBytes > MAX_ACTIVE_UPLOAD_BYTES) {
+    throw new ApiError('Active uploads cannot reserve more than 1.5 GB at a time.', 429, 'upload_quota_exceeded')
   }
 }
 
