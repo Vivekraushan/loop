@@ -51,7 +51,8 @@ const s3 = new S3Client({
 })
 
 const port = Number(process.env.PORT ?? 8080)
-const concurrencyLimit = Math.max(1, Number(process.env.MAX_CONCURRENT_JOBS ?? 1))
+// Keep transcoding concurrency hard-capped at one job to protect the low-cost deployment.
+const concurrencyLimit = 1
 const activeJobs = new Set<string>()
 
 function hmac(value: string): string {
@@ -396,12 +397,16 @@ async function processJob(job: VideoJob): Promise<void> {
     const fullDirectory = join(temporaryDirectory, 'full')
     const previewDirectory = join(temporaryDirectory, 'preview')
     await Promise.all([mkdir(fullDirectory), mkdir(previewDirectory)])
+    const MAX_OUTPUT_RESOLUTION = 1080
     const ladders = [
       { resolution: 360, bitrateKbps: 800 },
       { resolution: 480, bitrateKbps: 1400 },
       { resolution: 720, bitrateKbps: 2800 },
       { resolution: 1080, bitrateKbps: 5000 },
-    ].filter((rendition) => Math.min(width, height) >= rendition.resolution)
+    ].filter((rendition) =>
+      rendition.resolution <= MAX_OUTPUT_RESOLUTION &&
+      Math.min(width, height) >= rendition.resolution
+    )
     const outputs = []
     for (const rendition of ladders) {
       const outputPath = join(fullDirectory, `${rendition.resolution}p`)
