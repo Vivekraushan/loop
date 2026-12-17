@@ -607,7 +607,7 @@ function App() {
   const [authToken, setAuthToken] = useState('')
   const [authMessage, setAuthMessage] = useState('')
   const [authError, setAuthError] = useState(false)
-  const [isSendingOtp, setIsSendingOtp] = useState(false)
+  const [isSendingLink, setIsSendingLink] = useState(false)
   const [isVerifyingOtp, setIsVerifyingOtp] = useState(false)
   const [isSigningOut, setIsSigningOut] = useState(false)
   const [isSavingProfile, setIsSavingProfile] = useState(false)
@@ -1388,7 +1388,7 @@ function App() {
       return
     }
 
-    setIsSendingOtp(true)
+    setIsSendingLink(true)
     setAuthMessage('')
     setAuthError(false)
     try {
@@ -1406,9 +1406,9 @@ function App() {
       setAuthMessage(`Enter the verification code sent to ${authEmail.trim()}.`)
     } catch (error: unknown) {
       setAuthError(true)
-      setAuthMessage(error instanceof Error ? error.message : 'Could not send the verification code.')
+      setAuthMessage(error instanceof Error ? error.message : 'Could not request a sign-in link.')
     } finally {
-      setIsSendingOtp(false)
+      setIsSendingLink(false)
     }
   }
 
@@ -1547,7 +1547,7 @@ function App() {
 
   async function handleResendOtp() {
     if (!supabase) return
-    setIsSendingOtp(true)
+    setIsSendingLink(true)
     setAuthError(false)
     setAuthMessage('')
     try {
@@ -1565,7 +1565,7 @@ function App() {
       setAuthError(true)
       setAuthMessage(error instanceof Error ? error.message : 'Could not resend the verification code.')
     } finally {
-      setIsSendingOtp(false)
+      setIsSendingLink(false)
     }
   }
 
@@ -2362,8 +2362,8 @@ function App() {
                   value={authEmail}
                   onChange={(event) => setAuthEmail(event.target.value)}
                 />
-                <button className="button button-dark auth-submit" type="submit" disabled={isSendingOtp || !supabase}>
-                  {isSendingOtp ? 'Sending code...' : 'Email me a code'} <ArrowRight size={16} />
+                <button className="button button-dark auth-submit" type="submit" disabled={isSendingLink || !supabase}>
+                  {isSendingLink ? 'Sending code...' : 'Email me a code'} <ArrowRight size={16} />
                 </button>
               </form>
             ) : (
@@ -2379,19 +2379,19 @@ function App() {
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
-                  pattern="[0-9]{6}"
-                  maxLength={6}
-                  placeholder="Enter 6-digit code"
+                  pattern="[0-9]{6,8}"
+                  maxLength={8}
+                  placeholder="Enter your email code"
                   required
                   value={authToken}
-                  onChange={(event) => setAuthToken(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                  onChange={(event) => setAuthToken(event.target.value.replace(/\D/g, '').slice(0, 8))}
                 />
                 <button className="button button-dark auth-submit" type="submit" disabled={isVerifyingOtp || !supabase}>
                   {isVerifyingOtp ? 'Verifying code...' : 'Verify and sign in'} <ArrowRight size={16} />
                 </button>
                 <div className="otp-actions">
-                  <button className="resend-code" type="button" onClick={handleResendOtp} disabled={isSendingOtp}>
-                    {isSendingOtp ? 'Sending…' : 'Resend code'}
+                  <button className="resend-code" type="button" onClick={handleResendOtp} disabled={isSendingLink}>
+                    {isSendingLink ? 'Sending…' : 'Resend code'}
                   </button>
                   <button className="resend-code" type="button" onClick={changeAuthEmail}>Change email</button>
                 </div>
