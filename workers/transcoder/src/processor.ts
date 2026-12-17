@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 
 type VideoJob = {
   jobId: string
@@ -353,6 +353,27 @@ async function uploadDirectory(localDirectory: string, objectPrefix: string): Pr
   }
 }
 
+async function deleteOutputPrefix(prefix: string): Promise<void> {
+  let continuationToken: string | undefined
+  do {
+    const page = await s3.send(new ListObjectsV2Command({
+      Bucket: bucketName,
+      Prefix: prefix,
+      ContinuationToken: continuationToken,
+    }))
+    const objects = (page.Contents ?? []).flatMap((object) =>
+      object.Key ? [{ Key: object.Key }] : []
+    )
+    if (objects.length > 0) {
+      await s3.send(new DeleteObjectsCommand({
+        Bucket: bucketName,
+        Delete: { Objects: objects, Quiet: true },
+      }))
+    }
+    continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined
+  } while (continuationToken)
+}
+
 async function postCallback(url: string, body: string): Promise<void> {
   const signature = hmac(body)
   let lastError: unknown
@@ -472,6 +493,11 @@ async function processJob(job: VideoJob): Promise<void> {
     await postCallback(job.callbackUrl, completion)
   } catch (error: unknown) {
     console.error('Video transcode failed', error instanceof Error ? error.name : 'unknown')
+    try {
+      await deleteOutputPrefix(job.outputPrefix)
+    } catch {
+      console.error('Could not clean partial R2 outputs', job.jobId)
+    }
     try {
       await reportFailure(job, 'transcode_failed')
     } catch {
