@@ -903,7 +903,7 @@ function App() {
 
   const filteredVideos = useMemo(() => {
     const query = search.trim().toLowerCase()
-    return feedVideos.filter((video) => {
+    const matches = feedVideos.filter((video) => {
       const matchesFilter =
         activeFilter === 'For you' ||
         (activeFilter === 'Short videos' && video.format === 'short') ||
@@ -922,7 +922,41 @@ function App() {
         `${video.title} ${video.creator} ${video.description} ${video.tag}`.toLowerCase().includes(query)
       return matchesFilter && matchesCategory && matchesNavigation && matchesSearch
     })
+    if (activeNav === 'Explore') {
+      matches.sort((left, right) =>
+        (right.viewsCount ?? 0) - (left.viewsCount ?? 0) || (right.likesCount ?? 0) - (left.likesCount ?? 0))
+    }
+    return matches
   }, [activeCategory, activeFilter, activeNav, feedVideos, followingIds, search, watchHistoryIds])
+
+  const searchTerm = search.trim()
+  const sectionCopy = useMemo(() => {
+    if (searchTerm) {
+      return {
+        heading: `Results for “${searchTerm}”`,
+        subtitle: `${filteredVideos.length} matching video${filteredVideos.length === 1 ? '' : 's'}`,
+        emptyTitle: 'No videos found',
+        emptyText: 'Try a different search or category.',
+      }
+    }
+    switch (activeNav) {
+      case 'Explore':
+        return { heading: 'Explore', subtitle: 'Most viewed among loaded videos', emptyTitle: 'Nothing to explore yet', emptyText: 'Videos will appear here once creators share them.' }
+      case 'Following':
+        return {
+          heading: 'Following',
+          subtitle: 'New videos from creators you follow',
+          emptyTitle: followingIds.size === 0 ? 'You aren’t following anyone yet' : 'No videos from your creators yet',
+          emptyText: followingIds.size === 0 ? 'Follow creators and their videos will show up here.' : 'Videos from creators you follow will show up here.',
+        }
+      case 'Saved':
+        return { heading: 'Saved', subtitle: 'Videos you bookmarked', emptyTitle: 'No saved videos yet', emptyText: 'Tap save on any video to keep it here.' }
+      case 'History':
+        return { heading: 'History', subtitle: 'Videos you watched recently', emptyTitle: 'No watch history yet', emptyText: 'Videos you watch will show up here.' }
+      default:
+        return { heading: 'Your feed', subtitle: 'Fresh picks, just for you', emptyTitle: 'No videos yet', emptyText: 'Public videos will show up here once creators share them. New uploads appear after processing finishes.' }
+    }
+  }, [activeNav, filteredVideos.length, followingIds, searchTerm])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -1826,7 +1860,7 @@ function App() {
           setUploadMessage('Upload finished, but stale resume information could not be cleared.')
         }
       }
-      setToast('Video upload accepted for processing.')
+      setToast('Upload complete. Your video is being processed and will appear in the feed once it is ready.')
       setUploadModalOpen(false)
       setFeedStatus('loading')
       setFeedReload((value) => value + 1)
@@ -2062,14 +2096,17 @@ function App() {
           <div className="feed-header">
             <div>
               <div className="eyebrow"><span className="eyebrow-dot" /> YOUR DAILY DOSE OF GOOD</div>
-              <h1>Made for your <em>moments.</em></h1>
-              <p className="feed-subtitle">A little inspiration, one scroll at a time.</p>
+              {activeNav === 'For you' && !searchTerm
+                ? <h1>Made for your <em>moments.</em></h1>
+                : <h1>{searchTerm ? 'Search' : activeNav}</h1>}
+              <p className="feed-subtitle">{activeNav === 'For you' && !searchTerm ? 'A little inspiration, one scroll at a time.' : sectionCopy.subtitle}</p>
             </div>
             <button className="button button-dark upload-top" type="button" onClick={handleUpload}>
               <Plus size={17} /> Create
             </button>
           </div>
 
+          {(activeNav === 'For you' || activeNav === 'Explore') && !searchTerm && (
           <section className="stories-section" aria-label="Stories">
             <div className="section-heading">
               <div><h2>Stories</h2><span className="live-label"><span /> LIVE NOW</span></div>
@@ -2096,12 +2133,13 @@ function App() {
               {storyStatus === 'ready' && storyFeed.length === 0 && <span className="story-state">No active stories yet.</span>}
             </div>
           </section>
+          )}
 
           <section className="feed-section">
             <div className="section-heading feed-section-heading">
-              <div><h2>Your feed</h2><span className="feed-count">Fresh picks, just for you</span></div>
-              <button type="button" className="feed-sort" onClick={() => setToast('Your feed is sorted by newest picks.')}>
-                <Sparkles size={14} /> For you <ChevronDown size={14} />
+              <div><h2>{sectionCopy.heading}</h2><span className="feed-count">{sectionCopy.subtitle}</span></div>
+              <button type="button" className="feed-sort" onClick={() => setToast(activeNav === 'Explore' ? 'Loaded videos are sorted by views, then likes.' : 'Your feed is sorted by newest picks.')}>
+                <Sparkles size={14} /> {activeNav === 'Explore' ? 'Most viewed' : 'Newest'} <ChevronDown size={14} />
               </button>
             </div>
             <div className="filter-row" role="tablist" aria-label="Filter videos">
@@ -2258,9 +2296,9 @@ function App() {
             ) : feedStatus === 'ready' ? (
               <div className="empty-state">
                 <Search size={23} />
-                <h3>{feedVideos.length ? 'No videos found' : 'No videos yet'}</h3>
-                <p>{feedVideos.length ? 'Try a different search or category.' : 'Public videos will show up here once creators share them.'}</p>
-                {feedVideos.length > 0 && <button type="button" className="text-button" onClick={() => { setSearch(''); setActiveFilter('For you'); setActiveCategory('') }}>Clear filters</button>}
+                <h3>{feedVideos.length && activeNav === 'For you' && !searchTerm ? 'No videos found' : sectionCopy.emptyTitle}</h3>
+                <p>{feedVideos.length && activeNav === 'For you' && !searchTerm ? 'Try a different search or category.' : sectionCopy.emptyText}</p>
+                {(feedVideos.length > 0 || activeNav !== 'For you' || searchTerm) && <button type="button" className="text-button" onClick={() => { setSearch(''); setActiveFilter('For you'); setActiveCategory(''); setActiveNav('For you') }}>Back to home feed</button>}
               </div>
             ) : null}
             {feedStatus === 'ready' && feedHasMore && (
