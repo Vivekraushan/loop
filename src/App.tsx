@@ -312,6 +312,8 @@ function Avatar({ src, name, size = 'medium' }: { src: string; name: string; siz
   )
 }
 
+let activeFeedPreview: HTMLVideoElement | null = null
+
 function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
   const ref = useRef<HTMLVideoElement>(null)
   useEffect(() => {
@@ -324,8 +326,13 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
     let controller: AbortController | null = null
     let visible = false
     let playing = false
+    let finished = false
+    let timeout: ReturnType<typeof setTimeout> | undefined
     const stop = () => {
       generation++
+      if (activeFeedPreview === el) activeFeedPreview = null
+      clearTimeout(timeout)
+      timeout = undefined
       playing = false
       controller?.abort()
       hls?.destroy()
@@ -336,7 +343,8 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
       el.style.opacity = '0'
     }
     const start = async () => {
-      if (playing || !visible || document.hidden) return
+      if (playing || finished || !visible || document.hidden || activeFeedPreview) return
+      activeFeedPreview = el
       playing = true
       const attempt = ++generation
       controller = new AbortController()
@@ -344,8 +352,10 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
         const body = responseRecord(await apiFetch(video.videoUrl + (video.videoUrl.includes('?') ? '&' : '?') + 'preview=1', {signal: controller.signal}, false))
         if (attempt !== generation) return
         if (body.preview !== true || typeof body.manifestUrl !== 'string') throw new Error('Preview unavailable')
-        const url = new URL(body.manifestUrl)
-        if (url.origin !== new URL(apiBaseUrl()).origin) throw new Error('Invalid preview origin')
+        const base = apiBaseUrl()
+        if (!base) throw new Error('Preview service unavailable')
+        const url = new URL(body.manifestUrl, base)
+        if (url.origin !== new URL(base).origin) throw new Error('Invalid preview origin')
         if (el.canPlayType('application/vnd.apple.mpegurl')) {
           el.src = url.href
           await el.play()
@@ -355,7 +365,7 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
           if (!Hls.isSupported()) throw new Error('Preview unsupported')
           hls = new Hls({maxBufferLength: 8, maxMaxBufferLength: 15})
           hls.on(Hls.Events.ERROR, (_event, data) => {if (data.fatal && attempt === generation) stop()})
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {if (attempt === generation) void el.play().catch(() => stop())})
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {if (attempt === generation) void el.play().catch(() => {if (attempt === generation) stop()})})
           hls.loadSource(url.href)
           hls.attachMedia(el)
         }
@@ -364,19 +374,23 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
     const observer = new IntersectionObserver(entries => {
       visible = entries[0]?.intersectionRatio >= 0.7
       if (visible) void start()
-      else stop()
+      else {finished = false; stop()}
     }, {threshold: [0, 0.7]})
     const visibility = () => {if (document.hidden) stop(); else void start()}
     const onPlaying = () => {
-      document.querySelectorAll<HTMLVideoElement>('video[data-feed-preview]').forEach(other => {if (other !== el) other.dispatchEvent(new Event('loop-preview-stop'))})
+      if (activeFeedPreview !== el) {stop(); return}
+      if (timeout === undefined) timeout = setTimeout(finish, 15000)
       el.style.opacity = '1'
     }
+    const finish = () => {finished = true; stop()}
+    const onTimeUpdate = () => {if (el.currentTime >= 15) finish()}
     observer.observe(el)
     document.addEventListener('visibilitychange', visibility)
     el.addEventListener('playing', onPlaying)
     el.addEventListener('loop-preview-stop', stop)
-    el.addEventListener('ended', stop)
-    return () => {observer.disconnect(); document.removeEventListener('visibilitychange', visibility); el.removeEventListener('playing', onPlaying); el.removeEventListener('loop-preview-stop', stop); el.removeEventListener('ended', stop); stop()}
+    el.addEventListener('ended', finish)
+    el.addEventListener('timeupdate', onTimeUpdate)
+    return () => {observer.disconnect(); document.removeEventListener('visibilitychange', visibility); el.removeEventListener('playing', onPlaying); el.removeEventListener('loop-preview-stop', stop); el.removeEventListener('ended', finish); el.removeEventListener('timeupdate', onTimeUpdate); stop()}
   }, [video.id, video.videoUrl, video.isDemo, enabled])
   return <video ref={ref} data-feed-preview="" muted playsInline preload="none" aria-hidden="true" style={{position:'absolute', inset:0, width:'100%', height:'100%', objectFit:'cover', opacity:0, pointerEvents:'none'}} />
 }
