@@ -56,6 +56,7 @@ import {
   type VideoComment,
 } from './lib/social'
 import { apiFetch, loadRazorpayCheckout } from './lib/api'
+import Chat from './Chat'
 import './App.css'
 
 type Video = {
@@ -624,6 +625,7 @@ function App() {
   const [storyImageError, setStoryImageError] = useState(false)
   const [activeVideo, setActiveVideo] = useState<Video | null>(null)
   const [shareTarget, setShareTarget] = useState<Video | null>(null)
+  const [chat, setChat] = useState<{ recipient?: string; sharedUrl?: string } | null>(null)
   const [activeCommentsVideo, setActiveCommentsVideo] = useState<Video | null>(null)
   const [feedVideos, setFeedVideos] = useState<Video[]>(supabase ? [] : videos.map((video) => ({ ...video, isDemo: true })))
   const [feedStatus, setFeedStatus] = useState<'loading' | 'ready' | 'error' | 'demo'>(supabase ? 'loading' : 'demo')
@@ -2372,7 +2374,7 @@ function App() {
         <button type="button" onClick={() => handleNavigation('For you')} className={activeNav === 'For you' ? 'mobile-nav-active' : ''}><House size={20} /><span>Home</span></button>
         <button type="button" onClick={() => handleNavigation('Explore')} className={activeNav === 'Explore' ? 'mobile-nav-active' : ''}><Compass size={20} /><span>Explore</span></button>
         <button type="button" className="mobile-create" onClick={handleUpload} aria-label="Create"><Plus size={22} /></button>
-        <button type="button" onClick={() => handleProtectedAction('Notifications')}><Bell size={20} /><span>Activity</span></button>
+        <button type="button" onClick={() => { if (requireSignIn()) setChat({}) }}><MessageCircle size={20} /><span>Messages</span></button>
         <button type="button" onClick={openProfileEditor}><span className="mobile-profile-placeholder">?</span><span>Profile</span></button>
       </nav>
 
@@ -2663,6 +2665,7 @@ function App() {
                 <h2 id="creator-profile-title">{publicCreator.displayName || publicCreator.username}</h2>
                 <p className="creator-profile-username">@{publicCreator.username}</p>
                 {publicCreator.bio && <p className="creator-profile-bio">{publicCreator.bio}</p>}
+                {publicCreator.id !== session?.user.id && <button className="button" type="button" onClick={() => { if (requireSignIn()) { setChat({ recipient: publicCreator.id }); setPublicCreatorStatus('idle') } }}>Message</button>}
                 {publicCreator.id !== session?.user.id && (
                   <button
                     type="button"
@@ -2840,11 +2843,14 @@ function App() {
               <a className="button auth-submit" href={'https://wa.me/?text=' + encodeURIComponent(shareUrl(shareTarget))} target="_blank" rel="noopener noreferrer">WhatsApp</a>
               <a className="button auth-submit" href={'https://t.me/share/url?url=' + encodeURIComponent(shareUrl(shareTarget))} target="_blank" rel="noopener noreferrer">Telegram</a>
               <button className="button auth-submit" type="button" onClick={() => void copyShare(shareTarget)}>Copy link</button>
+              <button className="button auth-submit" type="button" onClick={() => { if (requireSignIn()) { setChat({ sharedUrl: shareUrl(shareTarget) }); setShareTarget(null) } }}>Send in Loop</button>
             </div>
             <p className="auth-note">Exclusive videos retain their access restrictions.</p>
           </section>
         </div>
       )}
+
+      {chat && session?.user.id && <Chat userId={session.user.id} recipient={chat.recipient} sharedUrl={chat.sharedUrl} onClose={() => setChat(null)} />}
 
       {activeVideo && (
         <VideoPlayer
