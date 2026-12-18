@@ -303,7 +303,8 @@ async function getPlayback(request: Request, env: Env, videoId: string): Promise
   const entitled = video.visibility === 'exclusive' && user?.id !== video.creator_id && user
     ? await userHasEntitlement(env, user.id, video.id)
     : false
-  const mode = playbackModeForViewer(
+  const previewOnly = new URL(request.url).searchParams.get('preview') === '1'
+  const mode = previewOnly ? 'preview' : playbackModeForViewer(
     video.visibility === 'exclusive' ? 'exclusive' : 'public',
     user?.id ?? null,
     video.creator_id,
