@@ -3021,3 +3021,16 @@ button.creator-profile-link,
     right: 6px;
   }
 }
+
+/* Creator-only frame selection uses the existing full video player. */
+.creator-poster-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 0;
+}
+.creator-poster-tools .button { white-space: normal; text-align: left; }
+.creator-poster-tools > span, .creator-poster-tools > p { font-size: 12px; }
+.creator-poster-tools > p { flex-basis: 100%; margin: 0; }
+.creator-poster-tools [role="alert"] { color: #e46a5d; }
