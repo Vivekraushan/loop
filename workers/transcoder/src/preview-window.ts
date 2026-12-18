@@ -1,6 +1,6 @@
 // Build a bounded edit window from Loop's existing private HLS rendition.
 // Only the trusted, unencrypted VOD playlist format produced by processor.ts is
-// accepted. This module does not access R2 or publish a replacement asset.
+// accepted. This module plans the bounded source read; it does not access R2 or publish output.
 export type PreviewWindow = {
   segments: string[]
   playlist: string
@@ -43,7 +43,7 @@ export function planPreviewWindow(
     const segment = /^segment_(\d{5})\.ts$/.exec(line)
     if (!segment || pendingDuration === null || Number(segment[1]) !== segments.length || segments.length >= 1000) {
       // No external URL, traversal, query, encryption, byte range, map or other
-      // URI-bearing directive may reach ffmpeg or the future R2 download step.
+      // URI-bearing directive may reach ffmpeg or the R2 download step.
       throw new Error('Unsupported HLS segment')
     }
     segments.push({ name: line, duration: pendingDuration, start: elapsed, index: segments.length })
@@ -68,3 +68,4 @@ export function planPreviewWindow(
   return { segments: window.map(s => s.name), playlist,
     seekSeconds: Math.max(0, startSeconds - window[0].start), durationSeconds }
 }
+

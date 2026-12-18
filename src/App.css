@@ -3034,3 +3034,16 @@ button.creator-profile-link,
 .creator-poster-tools > span, .creator-poster-tools > p { font-size: 12px; }
 .creator-poster-tools > p { flex-basis: 100%; margin: 0; }
 .creator-poster-tools [role="alert"] { color: #e46a5d; }
+
+
+.creator-preview-tools { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid #8884; }
+.creator-preview-tools h3, .creator-preview-tools p { margin: 0; }
+.creator-preview-tools h3 { font-size: 14px; }
+.creator-preview-tools p, .creator-preview-tools label { font-size: 12px; }
+.creator-preview-fields { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.creator-preview-fields label { flex: 1 1 95px; display: grid; gap: 4px; }
+.creator-preview-fields input { width: 100%; min-width: 0; padding: 8px; border: 1px solid #8886; border-radius: 8px; color: inherit; background: transparent; }
+.creator-preview-fields .button { white-space: normal; }
+.creator-preview-tools .preview-confirm { display: flex; gap: 8px; align-items: center; }
+.creator-preview-tools > .button { justify-self: start; white-space: normal; }
+.creator-preview-tools [role="alert"] { color: #e46a5d; }

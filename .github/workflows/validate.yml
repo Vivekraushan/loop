@@ -26,7 +26,17 @@ jobs:
         run: npm run lint
       - name: Build frontend
         run: npm run build
+      - name: Ensure FFmpeg is available
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+      - name: Install transcoder dependencies
+        run: npm ci --prefix workers/transcoder
+      - name: Build transcoder
+        run: npm run build --prefix workers/transcoder
       - name: Run security tests
         run: npm run test:security
       - name: Type-check API Worker
         run: npx tsc --project workers/api/tsconfig.json --noEmit
+

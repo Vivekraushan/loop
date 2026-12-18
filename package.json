@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test:security": "node --test workers/api/tests/security.test.mjs workers/api/tests/poster.test.mjs workers/transcoder/tests/preview-window.test.mjs",
+    "test:security": "node --test workers/api/tests/security.test.mjs workers/api/tests/poster.test.mjs workers/transcoder/tests/preview-window.test.mjs workers/api/tests/preview-edit.test.mjs workers/transcoder/tests/preview-edit.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -27,3 +27,4 @@
     "vite": "^8.4.3"
   }
 }
+

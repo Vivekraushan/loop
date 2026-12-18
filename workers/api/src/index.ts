@@ -162,7 +162,7 @@ function limitStream(body: ReadableStream<Uint8Array>, maximumBytes: number): Re
   })
 }
 
-async function readLimitedBody(request: Request, maximumBytes: number): Promise<Uint8Array> {
+async function readLimitedBody(request: Request | Response, maximumBytes: number): Promise<Uint8Array> {
   if (!request.body) throw new ApiError('Request body is missing.')
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []
@@ -501,6 +501,149 @@ async function updatePoster(request: Request, env: Env, videoId: string): Promis
     try { await bucket.delete(video.poster_key) } catch { console.warn('Could not remove previous custom poster', video.id) }
   }
   return jsonResponse(request, env, 200, { version })
+}
+
+// Creator-selected previews are deliberately short and use a small, independent
+// copy of the existing 360p rendition. Never publish a pointer into full media.
+const maxPreviewEditSeconds = 15
+const maxPreviewEditBytes = 2 * 1024 * 1024
+const previewSegmentName = (index: number) => `segment_${String(index).padStart(5, '0')}.ts`
+
+function decodePreviewEdit(value: unknown, videoId: string, jobId: string, seconds: number) {
+  const row = asRecord(value)
+  const invalid = () => new ApiError('The processor returned an invalid preview.', 502, 'invalid_preview_output')
+  if (row.videoId !== videoId || row.jobId !== jobId || !Array.isArray(row.segments) ||
+      row.segments.length < 1 || row.segments.length > 5) throw invalid()
+  let total = 0
+  let duration = 0
+  const segments = row.segments.map((value: unknown, index: number) => {
+    const segment = asRecord(value)
+    if (typeof segment.duration !== 'number' || !Number.isFinite(segment.duration) ||
+        segment.duration < 0.001 || segment.duration > 5 ||
+        typeof segment.data !== 'string' || segment.data.length > Math.ceil(maxPreviewEditBytes / 3) * 4 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(segment.data)) throw invalid()
+    let raw: string
+    try { raw = atob(segment.data) } catch { throw invalid() }
+    total += raw.length
+    duration += segment.duration
+    if (total > maxPreviewEditBytes || raw.length < 188 || raw.length % 188 !== 0) throw invalid()
+    const buffer = new ArrayBuffer(raw.length)
+    const bytes = new Uint8Array(buffer)
+    for (let offset = 0; offset < raw.length; offset++) {
+      bytes[offset] = raw.charCodeAt(offset)
+      if (offset % 188 === 0 && bytes[offset] !== 0x47) throw invalid()
+    }
+    return { name: previewSegmentName(index), duration: segment.duration, buffer }
+  })
+  if (Math.abs(duration - seconds) > 0.25) throw invalid()
+  // Construct the public-facing playlist here from known names and durations.
+  // No processor-supplied URI, arbitrary R2 key or HLS directive is accepted.
+  const playlist = ['#EXTM3U', '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:' + Math.ceil(Math.max(...segments.map(s => s.duration))),
+    '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-INDEPENDENT-SEGMENTS',
+    ...segments.flatMap(s => ['#EXTINF:' + s.duration.toFixed(6) + ',', s.name]), '#EXT-X-ENDLIST', ''].join('\n')
+  return { segments, playlist }
+}
+
+async function removeCustomPreview(env: Env, prefix: string): Promise<void> {
+  const bucket = mediaBucket(env)
+  // Only versioned edit directories that this API exclusively creates reach
+  // here. The original generated preview and all full-video objects are kept.
+  const keys = ['index.m3u8', ...Array.from({ length: 5 }, (_, i) => previewSegmentName(i))]
+  const outcomes = await Promise.allSettled(keys.map(name => bucket.delete(`${prefix}/${name}`)))
+  if (outcomes.some(result => result.status === 'rejected')) console.warn('Custom preview cleanup incomplete', prefix)
+}
+
+async function updatePreview(request: Request, env: Env, videoId: string): Promise<Response> {
+  const user = await authUser(request, env)
+  if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
+  await enforceRateLimit(request, env, 'preview-edit', user.id)
+  const video = await loadVideo(env, videoId)
+  if (video.creator_id !== user.id) throw new ApiError('Video not found.', 404, 'not_found')
+  const fullPrefix = `processed/${video.creator_id}/${video.id}/full`
+  if (video.status !== 'ready' || video.hls_key !== fullPrefix + '/master.m3u8') {
+    throw new ApiError('This video is not ready for preview editing.', 409, 'video_not_ready')
+  }
+  let data: Record<string, unknown>
+  try { data = asRecord(JSON.parse(new TextDecoder().decode(await readLimitedBody(request, 1024)))) }
+  catch (error) {
+    if (error instanceof ApiError) throw error
+    throw new ApiError('Invalid preview selection.')
+  }
+  const start = data.startSeconds
+  const duration = data.durationSeconds
+  if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 ||
+      typeof duration !== 'number' || !Number.isSafeInteger(duration) ||
+      duration < 1 || duration > maxPreviewEditSeconds ||
+      start + duration > Math.min(video.duration_seconds, 1800) || data.confirmPublicPreview !== true) {
+    throw new ApiError('Choose a public preview of 1–15 seconds within your video and confirm publishing.', 400, 'invalid_preview_range')
+  }
+  const bucket = mediaBucket(env)
+  const processor = new URL(requiredEnv(env.FFMPEG_PROCESSOR_URL, 'FFMPEG_PROCESSOR_URL'))
+  if (processor.pathname !== '/process' || processor.search || processor.hash || processor.username || processor.password) {
+    throw new ApiError('Preview processing is not configured.', 503, 'processing_unavailable')
+  }
+  processor.pathname = '/preview-edit'
+  const jobId = crypto.randomUUID()
+  const body = JSON.stringify({ jobId, videoId: video.id, sourcePrefix: fullPrefix, startSeconds: start, durationSeconds: duration })
+  const signature = await hmacHex(requiredEnv(env.PROCESSOR_SHARED_SECRET, 'PROCESSOR_SHARED_SECRET'), body)
+  let generated: Response
+  try {
+    generated = await fetch(processor, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(85_000),
+      headers: { 'Content-Type': 'application/json', 'X-Loop-Processor-Signature': signature }, body,
+    })
+  } catch {
+    throw new ApiError('Preview processing is unavailable. Your current preview is unchanged.', 503, 'processor_unavailable')
+  }
+  if (generated.status === 503) throw new ApiError('The video processor is busy. Try again shortly.', 503, 'processor_busy')
+  if (!generated.ok) throw new ApiError('Could not generate this preview. Try another selection.', 502, 'preview_processing_failed')
+  let decoded: ReturnType<typeof decodePreviewEdit>
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(await readLimitedBody(generated, 3 * 1024 * 1024)))
+    decoded = decodePreviewEdit(payload, video.id, jobId, duration)
+  } catch {
+    throw new ApiError('The processor returned an invalid preview. Your current preview is unchanged.', 502, 'invalid_preview_output')
+  }
+  const base = `processed/${video.creator_id}/${video.id}/preview-edits/`
+  const prefix = base + jobId
+  const key = prefix + '/index.m3u8'
+  try {
+    for (const segment of decoded.segments) {
+      await bucket.put(prefix + '/' + segment.name, segment.buffer, { httpMetadata: { contentType: 'video/mp2t', cacheControl: 'private, max-age=60' } })
+    }
+    const playlist = new TextEncoder().encode(decoded.playlist)
+    const playlistBuffer = new ArrayBuffer(playlist.byteLength)
+    new Uint8Array(playlistBuffer).set(playlist)
+    await bucket.put(key, playlistBuffer, { httpMetadata: { contentType: 'application/vnd.apple.mpegurl', cacheControl: 'private, max-age=60' } })
+  } catch (error) {
+    await removeCustomPreview(env, prefix)
+    throw error
+  }
+  // Compare-and-swap the current pointer; never overwrite a concurrent edit,
+  // a new encoding, or a video whose visibility/ownership/status has changed.
+  let updated: Record<string, unknown>[]
+  try {
+    const current = video.preview_key === null ? 'is.null' : 'eq.' + encodeURIComponent(video.preview_key)
+    updated = asRows(await dbRequest(env,
+      `videos?id=eq.${encodeURIComponent(video.id)}&creator_id=eq.${encodeURIComponent(user.id)}&status=eq.ready&visibility=eq.${encodeURIComponent(video.visibility)}&hls_key=eq.${encodeURIComponent(video.hls_key)}&preview_key=${current}&select=id`, {
+        method: 'PATCH', headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ preview_key: key, preview_seconds: duration }),
+      }))
+  } catch (error) {
+    // The commit may have succeeded. Never delete a potentially live preview.
+    console.warn('Preview pointer update uncertain', video.id, jobId)
+    throw error
+  }
+  if (updated.length !== 1) {
+    if (updated.length === 0) await removeCustomPreview(env, prefix)
+    throw new ApiError('The video changed. Reopen it and try again.', 409, 'preview_conflict')
+  }
+  const previous = video.preview_key?.startsWith(base) ? video.preview_key.slice(base.length).split('/') : []
+  if (previous.length === 2 && uuid(previous[0]) && previous[1] === 'index.m3u8' && previous[0] !== jobId) {
+    await removeCustomPreview(env, base + previous[0])
+  }
+  return jsonResponse(request, env, 200, { version: jobId, previewSeconds: duration })
 }
 
 function extensionForImage(type: string): string {
@@ -1341,6 +1484,12 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     requiredMethods(request, 'GET')
     return getPlayback(request, env, playbackMatch[1])
   }
+  const previewMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/preview$/i)
+  if (previewMatch) {
+    requiredMethods(request, 'PUT')
+    return updatePreview(request, env, previewMatch[1])
+  }
+
   const posterMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/poster$/i)
   if (posterMatch) {
     requiredMethods(request, 'GET', 'PUT')
@@ -1440,3 +1589,4 @@ export default {
   fetch: handleFetch,
   queue: handleQueue,
 }
+
