@@ -93,3 +93,30 @@ begin
 end $$;
 revoke all on function public.chat_start(uuid),public.chat_respond(uuid,boolean),public.chat_send(uuid,text) from public,anon,authenticated;
 grant execute on function public.chat_start(uuid),public.chat_respond(uuid,boolean),public.chat_send(uuid,text) to authenticated;
+
+create table public.chat_reads (
+ conversation_id uuid not null references public.chat_conversations(id) on delete cascade,
+ user_id uuid not null references public.profiles(id) on delete cascade,
+ read_at timestamptz not null default now(),
+ primary key(conversation_id,user_id)
+);
+alter table public.chat_reads enable row level security;
+revoke all on public.chat_reads from anon,authenticated;
+grant select,insert,update on public.chat_reads to authenticated;
+create policy chat_reads_own on public.chat_reads for all to authenticated
+using (user_id=(select auth.uid()))
+with check (user_id=(select auth.uid()) and exists(select 1 from public.chat_conversations c where c.id=conversation_id and (select auth.uid()) in (c.requester_id,c.recipient_id)));
+create table public.chat_reports (
+ id uuid primary key default gen_random_uuid(),
+ message_id uuid not null references public.chat_messages(id) on delete cascade,
+ reporter_id uuid not null references public.profiles(id) on delete cascade,
+ reason text not null check(char_length(trim(reason)) between 1 and 500),
+ created_at timestamptz not null default now(),
+ unique(message_id,reporter_id)
+);
+alter table public.chat_reports enable row level security;
+revoke all on public.chat_reports from anon,authenticated;
+grant insert on public.chat_reports to authenticated;
+create policy chat_report_participant on public.chat_reports for insert to authenticated
+with check (reporter_id=(select auth.uid()) and exists(select 1 from public.chat_messages m where m.id=message_id and m.sender_id<>(select auth.uid())));
+alter publication supabase_realtime add table public.chat_conversations,public.chat_messages;
