@@ -2785,3 +2785,7 @@ button.creator-profile-link,
     transition-duration: 0.01ms !important;
   }
 }
+
+.share-options { display: grid; gap: 10px; margin-top: 14px; }
+.share-options .button { display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
+.share-options input { min-width: 0; width: 100%; }
