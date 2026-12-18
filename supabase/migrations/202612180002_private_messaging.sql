@@ -120,3 +120,14 @@ grant insert on public.chat_reports to authenticated;
 create policy chat_report_participant on public.chat_reports for insert to authenticated
 with check (reporter_id=(select auth.uid()) and exists(select 1 from public.chat_messages m where m.id=message_id and m.sender_id<>(select auth.uid())));
 alter publication supabase_realtime add table public.chat_conversations,public.chat_messages;
+
+create function public.chat_unread_counts()
+returns table(conversation_id uuid,unread_count bigint)
+language sql stable security invoker set search_path='' as $$
+ select m.conversation_id,count(*) from public.chat_messages m
+ left join public.chat_reads r on r.conversation_id=m.conversation_id and r.user_id=auth.uid()
+ where m.sender_id<>auth.uid() and m.created_at>coalesce(r.read_at,'-infinity'::timestamptz)
+ group by m.conversation_id;
+$$;
+revoke all on function public.chat_unread_counts() from public,anon,authenticated;
+grant execute on function public.chat_unread_counts() to authenticated;
