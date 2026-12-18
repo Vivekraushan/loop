@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -380,9 +380,11 @@ async function reportFailure(job: VideoJob, code: string): Promise<void> {
 
 async function processJob(job: VideoJob): Promise<void> {
   let temporaryDirectory = ''
+  let stage = 'prepare'
   try {
     temporaryDirectory = await mkdtemp(join(tmpdir(), 'loop-transcode-'))
     const sourcePath = join(temporaryDirectory, 'source')
+    stage = 'download-source'
     const response = await s3.send(new GetObjectCommand({ Bucket: bucketName, Key: job.sourceKey }))
     if (!response.Body || !('pipe' in response.Body)) throw new Error('Source object is not a readable stream')
     if (typeof response.ContentLength === 'number' && response.ContentLength > 2 * 1024 * 1024 * 1024) {
@@ -392,6 +394,7 @@ async function processJob(job: VideoJob): Promise<void> {
     const sourceStats = await stat(sourcePath)
     if (sourceStats.size < 1 || sourceStats.size > 2 * 1024 * 1024 * 1024) throw new Error('Invalid source object size')
 
+    stage = 'inspect-video'
     const { durationSeconds, width, height } = await inspectVideo(sourcePath, job.metadata.format)
     const fullDirectory = join(temporaryDirectory, 'full')
     const previewDirectory = join(temporaryDirectory, 'preview')
@@ -402,6 +405,7 @@ async function processJob(job: VideoJob): Promise<void> {
       { resolution: 720, bitrateKbps: 2800 },
       { resolution: 1080, bitrateKbps: 5000 },
     ].filter((rendition) => Math.min(width, height) >= rendition.resolution)
+    stage = 'encode-hls'
     const outputs = []
     for (const rendition of ladders) {
       const outputPath = join(fullDirectory, `${rendition.resolution}p`)
@@ -428,6 +432,7 @@ async function processJob(job: VideoJob): Promise<void> {
       ),
     ])
 
+    stage = 'poster'
     const posterPath = join(temporaryDirectory, 'poster.jpg')
     const posterTimestamp = Math.max(0, Math.min(3, durationSeconds / 3, job.metadata.previewSeconds / 2))
     await runCommand('ffmpeg', [
@@ -441,6 +446,7 @@ async function processJob(job: VideoJob): Promise<void> {
     ], 60_000)
     if ((await stat(posterPath)).size === 0) throw new Error('Generated poster is empty')
 
+    stage = 'upload-output'
     const fullKey = `${job.outputPrefix}/full`
     const previewKey = `${job.outputPrefix}/preview`
     await Promise.all([
@@ -463,9 +469,15 @@ async function processJob(job: VideoJob): Promise<void> {
       posterKey: `${job.outputPrefix}/poster.jpg`,
       durationSeconds,
     })
+    stage = 'report-completion'
     await postCallback(job.callbackUrl, completion)
   } catch (error: unknown) {
-    console.error('Video transcode failed', error instanceof Error ? error.name : 'unknown')
+    const details = error as { name?: unknown; code?: unknown; $metadata?: { httpStatusCode?: number } } | null
+    const safeCode = (value: unknown) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : 'unknown'
+    console.error('Video transcode failed', job.jobId, `stage=${stage}`, {
+      name: safeCode(details?.name), code: safeCode(details?.code),
+      httpStatus: details?.$metadata?.httpStatusCode,
+    })
     try {
       await reportFailure(job, 'transcode_failed')
     } catch {
@@ -529,4 +541,8 @@ const server = createServer(async (request, response) => {
 
 server.listen(port, '0.0.0.0', () => {
   console.log(`Loop transcoder listening on ${port}`)
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    const check = spawnSync(tool, ['-version'], { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL' })
+    console.log(check.error || check.status !== 0 ? `STARTUP CHECK FAILED: ${tool}` : `${tool} OK`)
+  }
 })
