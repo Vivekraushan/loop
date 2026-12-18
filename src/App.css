@@ -2789,3 +2789,14 @@ button.creator-profile-link,
 .share-options { display: grid; gap: 10px; margin-top: 14px; }
 .share-options .button { display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
 .share-options input { min-width: 0; width: 100%; }
+
+.chat-modal { width: min(560px, 94vw); max-height: 85dvh; overflow-y: auto; }
+.chat-list { display: grid; gap: 8px; margin-top: 16px; }
+.chat-list .button { justify-content: flex-start; }
+.chat-thread { display: flex; flex-direction: column; gap: 10px; min-height: 120px; max-height: 40dvh; overflow-y: auto; padding: 12px 0; }
+.chat-own, .chat-other { padding: 10px 14px; border-radius: 16px; max-width: 85%; overflow-wrap: anywhere; white-space: pre-wrap; }
+.chat-own { align-self: flex-end; background: #242424; color: white; }
+.chat-other { align-self: flex-start; background: #e9e9e9; color: #202020; }
+.chat-own a { color: inherit; text-decoration: underline; }
+.chat-modal textarea { width: 100%; box-sizing: border-box; min-height: 64px; resize: vertical; font: inherit; padding: 10px; border: 1px solid #aaa; border-radius: 10px; }
+.chat-modal form { display: grid; gap: 8px; }
