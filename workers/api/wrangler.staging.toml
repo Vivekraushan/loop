@@ -1,0 +1,40 @@
+name = "loop-api-staging"
+main = "src/index.ts"
+compatibility_date = "2026-05-01"
+workers_dev = true
+
+# Isolated staging storage. Never point this config at production resources.
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "loop-media-staging"
+
+[[queues.producers]]
+binding = "VIDEO_JOBS"
+queue = "loop-video-jobs-staging"
+
+[[queues.consumers]]
+queue = "loop-video-jobs-staging"
+max_batch_size = 1
+max_retries = 5
+
+# Separate namespace ID from production (2612161603).
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "2612161604"
+simple = { limit = 240, period = 60 }
+
+[vars]
+PAYMENTS_ENABLED = "false"
+APP_ORIGINS = "http://localhost:5173"
+
+[observability]
+enabled = true
+
+# Before deployment, configure these as Worker secrets/vars:
+# SUPABASE_URL
+# SUPABASE_ANON_KEY
+# SUPABASE_SERVICE_ROLE_KEY (secret)
+# PLAYBACK_TOKEN_SECRET (secret)
+# PROCESSOR_SHARED_SECRET (secret)
+# FFMPEG_PROCESSOR_URL (staging transcoder only)
+# API_ORIGIN (staging Worker URL)
