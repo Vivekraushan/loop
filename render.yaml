@@ -2,7 +2,7 @@ services:
   - type: web
     name: loop-transcoder-staging
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
     branch: staging-environment-upload-fix
     rootDir: workers/transcoder
