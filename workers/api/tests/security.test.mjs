@@ -67,3 +67,101 @@ test('multipart completion requires exact R2 part confirmations and reserved byt
   assert.equal(multipartPartsMatchReservation([{ ...first, size: 1024 }, last], supplied, 2048), false)
   assert.equal(multipartPartsMatchReservation([{ ...first, size: 101 * 1024 * 1024 }, last], supplied, total), false)
 })
+
+// Test the actual Worker entry point without a network or deployment. The Worker
+// bundler resolves extensionless imports; Node's TS loader needs explicit suffixes.
+test('playback returns before analytics completes and preserves authorized manifest modes', async (t) => {
+  const { registerHooks } = await import('node:module')
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.endsWith('/src/index.ts') &&
+          (specifier === './shared' || specifier === './media-authorization')) {
+        return nextResolve(specifier + '.ts', context)
+      }
+      return nextResolve(specifier, context)
+    },
+  })
+  let worker
+  try {
+    worker = (await import('../src/index.ts')).default
+  } finally {
+    hook.deregister()
+  }
+
+  const videoId = 'd69afff2-15ef-4950-ba61-5ac0a60e76e9'
+  const video = {
+    id: videoId, creator_id: 'creator-id', status: 'ready', visibility: 'public',
+    hls_key: 'videos/test/full/master.m3u8', preview_key: 'videos/test/preview/master.m3u8',
+    poster_key: 'videos/test/poster.jpg', source_key: 'videos/test/source.mp4',
+    format: 'short', duration_seconds: 60, preview_seconds: 15, price_minor: null,
+  }
+  const env = {
+    SUPABASE_URL: 'https://supabase.test', SUPABASE_SERVICE_ROLE_KEY: 'fixture-only',
+    PLAYBACK_TOKEN_SECRET: 'fixture-signing-key-32-characters-only',
+    RATE_LIMITER: { limit: async () => ({ success: true }) },
+  }
+  let releaseWrite
+  let writeStarted
+  let writeCount = 0
+  let body
+  let writeStatus = 201
+  const deferredWrite = new Promise(resolve => { releaseWrite = resolve })
+  const seenWrite = new Promise(resolve => { writeStarted = resolve })
+
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('/rest/v1/videos?')) return Response.json([video])
+    if (String(url).endsWith('/rest/v1/video_view_events')) {
+      writeCount++
+      body = JSON.parse(init.body)
+      assert.equal(init.headers.get('Prefer'), 'resolution=ignore-duplicates,return=minimal')
+      writeStarted()
+      await deferredWrite
+      return new Response(null, { status: writeStatus })
+    }
+    throw new Error('Unexpected test network request: ' + url)
+  })
+
+  const pending = []
+  const ctx = { waitUntil: promise => pending.push(promise) }
+  const request = new Request('https://api.test/v1/videos/' + videoId + '/playback',
+    { headers: { 'CF-Connecting-IP': '192.0.2.1', 'User-Agent': 'loop-test' } })
+  let timer
+  try {
+    const response = await Promise.race([
+      worker.fetch(request, env, ctx),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Playback blocked on view recording')), 1000)
+      }),
+    ])
+    assert.equal(response.status, 200)
+    const result = await response.json()
+    assert.equal(result.preview, false)
+    assert.match(result.manifestUrl, /\/full\/master\.m3u8\?token=/)
+    assert.equal(pending.length, 1)
+    await seenWrite
+    assert.equal(writeCount, 1)
+    assert.equal(body.video_id, videoId)
+    assert.equal(body.viewer_id, null)
+    assert.match(body.visitor_hash, /^[a-f0-9]{64}$/)
+  } finally {
+    clearTimeout(timer)
+    releaseWrite()
+    await Promise.all(pending)
+  }
+
+  video.visibility = 'exclusive'
+  writeStatus = 500 // A failed best-effort analytics write must not fail playback.
+  const previewResponse = await worker.fetch(request, env, ctx)
+  assert.equal(previewResponse.status, 200)
+  const result = await previewResponse.json()
+  assert.equal(result.preview, true)
+  assert.match(result.manifestUrl, /\/preview\/master\.m3u8\?token=/)
+  await Promise.all(pending)
+  assert.equal(writeCount, 2)
+
+  video.status = 'processing'
+  const denied = await worker.fetch(request, env, ctx)
+  assert.equal(denied.status, 409)
+  assert.equal(writeCount, 2)
+  assert.equal(pending.length, 2)
+})
