@@ -41,6 +41,8 @@ type VideoRow = {
   price_minor: number | null
 }
 
+type WorkerContext = { waitUntil(promise: Promise<unknown>): void }
+
 type PlaybackClaims = {
   videoId: string
   userId: string | null
@@ -294,7 +296,7 @@ function rewritePlaylist(
   }).join('\n')
 }
 
-async function getPlayback(request: Request, env: Env, videoId: string): Promise<Response> {
+async function getPlayback(request: Request, env: Env, videoId: string, ctx: WorkerContext): Promise<Response> {
   const user = await authUser(request, env, true)
   await enforceRateLimit(request, env, 'playback-init', user?.id)
   const video = await loadVideo(env, videoId)
@@ -318,7 +320,6 @@ async function getPlayback(request: Request, env: Env, videoId: string): Promise
       'media_not_found',
     )
   }
-  await recordVideoView(request, env, video, user)
   const token = await signPlaybackToken(env, {
     videoId: video.id,
     userId: user?.id ?? null,
@@ -332,6 +333,11 @@ async function getPlayback(request: Request, env: Env, videoId: string): Promise
     `/v1/media/${encodeURIComponent(video.id)}/${mode}/${encodePath(manifestPath)}?token=${encodeURIComponent(token)}`,
     request.url,
   )
+  // Analytics is best effort and must not delay a usable, authorized manifest.
+  // Keep the Worker alive for the existing deduplicated view write.
+  ctx.waitUntil(recordVideoView(request, env, video, user).catch(() => {
+    console.warn('Could not record video view', 'analytics_error')
+  }))
   return jsonResponse(request, env, 200, {
     manifestUrl: manifestUrl.href,
     expiresInSeconds: 600,
@@ -1236,7 +1242,7 @@ function requiredMethods(request: Request, ...methods: string[]) {
   }
 }
 
-async function routeRequest(request: Request, env: Env): Promise<Response> {
+async function routeRequest(request: Request, env: Env, ctx: WorkerContext): Promise<Response> {
   const url = new URL(request.url)
   const path = url.pathname
 
@@ -1254,7 +1260,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   const playbackMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/playback$/i)
   if (playbackMatch) {
     requiredMethods(request, 'GET')
-    return getPlayback(request, env, playbackMatch[1])
+    return getPlayback(request, env, playbackMatch[1], ctx)
   }
   const posterMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/poster$/i)
   if (posterMatch) {
@@ -1320,7 +1326,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   throw new ApiError('Endpoint not found.', 404, 'not_found')
 }
 
-async function handleFetch(request: Request, env: Env): Promise<Response> {
+async function handleFetch(request: Request, env: Env, ctx: WorkerContext): Promise<Response> {
   const origin = request.headers.get('Origin')
   if (origin && !allowedOrigins(env).has(origin)) {
     return jsonResponse(request, env, 403, { error: 'Origin is not allowed.', code: 'origin_not_allowed' })
@@ -1329,7 +1335,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 204, headers: headersForCors(request, env) })
   }
   try {
-    return await routeRequest(request, env)
+    return await routeRequest(request, env, ctx)
   } catch (error: unknown) {
     if (error instanceof ApiError) {
       return jsonResponse(request, env, error.status, { error: error.message, code: error.code })
