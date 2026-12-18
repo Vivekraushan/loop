@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, "fix/r2-multipart-upload-status"]
+    branches: [main, "fix/r2-multipart-upload-status", "staging-environment-upload-fix"]
 
 permissions:
   contents: read
@@ -30,3 +30,5 @@ jobs:
         run: npm run test:security
       - name: Type-check API Worker
         run: npx tsc --project workers/api/tsconfig.json --noEmit
+      - name: Type-check transcoder
+        run: npm --prefix workers/transcoder ci && npm --prefix workers/transcoder run build
