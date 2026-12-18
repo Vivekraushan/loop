@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import {
   ArrowDown,
@@ -56,8 +56,9 @@ import {
   type VideoComment,
 } from './lib/social'
 import { apiFetch, loadRazorpayCheckout } from './lib/api'
-import Chat from './Chat'
 import './App.css'
+
+const Chat = lazy(() => import('./Chat'))
 
 type Video = {
   id: string
@@ -304,7 +305,7 @@ function formatPrice(priceMinor: number | null | undefined): string {
 
 function Avatar({ src, name, size = 'medium' }: { src: string; name: string; size?: 'small' | 'medium' | 'large' }) {
   return src ? (
-    <img className={`avatar avatar-${size}`} src={src} alt={`${name}'s profile`} />
+    <img className={`avatar avatar-${size}`} src={src} alt={`${name}'s profile`} loading="lazy" decoding="async" />
   ) : (
     <span className={`avatar avatar-${size} avatar-placeholder`} aria-label={name}>
       <Plus size={18} />
@@ -314,33 +315,44 @@ function Avatar({ src, name, size = 'medium' }: { src: string; name: string; siz
 
 let activeFeedPreview: HTMLVideoElement | null = null
 
-function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
+function FeedPreview({ video, enabled, maxSeconds = 15 }: { video: Video; enabled: boolean; maxSeconds?: number }) {
   const ref = useRef<HTMLVideoElement>(null)
+
   useEffect(() => {
     const el = ref.current
-    if (!el || !enabled || video.isDemo || !('IntersectionObserver' in window)) return
-    const connection = (navigator as Navigator & {connection?: {saveData?: boolean}}).connection
-    if (connection?.saveData || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    if (!el || !enabled || video.isDemo || !video.videoUrl || !('IntersectionObserver' in window)) return
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+    if (connection?.saveData || connection?.effectiveType === '2g' || connection?.effectiveType === 'slow-2g' ||
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+
     let generation = 0
     let hls: import('hls.js').default | null = null
     let controller: AbortController | null = null
     let visible = false
     let playing = false
     let finished = false
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    let startupTimeout: ReturnType<typeof setTimeout> | undefined
+    let disposed = false
+    let startTimer: ReturnType<typeof setTimeout> | undefined
+    let playbackTimer: ReturnType<typeof setTimeout> | undefined
+    let startupTimer: ReturnType<typeof setTimeout> | undefined
+
     const stop = () => {
+      clearTimeout(startTimer)
+      startTimer = undefined
+      // Unseen cards should not reset their video element or start any network work.
+      if (!playing && !controller && !hls) return
       generation++
       if (activeFeedPreview === el) {
         activeFeedPreview = null
         queueMicrotask(() => document.dispatchEvent(new Event('loop-preview-available')))
       }
-      clearTimeout(startupTimeout)
-      startupTimeout = undefined
-      clearTimeout(timeout)
-      timeout = undefined
+      clearTimeout(startupTimer)
+      clearTimeout(playbackTimer)
+      startupTimer = undefined
+      playbackTimer = undefined
       playing = false
       controller?.abort()
+      controller = null
       hls?.destroy()
       hls = null
       el.pause()
@@ -348,62 +360,90 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
       el.load()
       el.style.opacity = '0'
     }
+
+    const finish = () => { finished = true; stop() }
+
     const start = async () => {
-      if (playing || finished || !visible || document.hidden || activeFeedPreview) return
+      if (disposed || playing || finished || !visible || document.hidden || activeFeedPreview) return
       activeFeedPreview = el
       playing = true
       const attempt = ++generation
       controller = new AbortController()
-      startupTimeout = setTimeout(() => {if (attempt === generation) finish()}, 15000)
+      startupTimer = setTimeout(() => { if (attempt === generation) finish() }, 15000)
       try {
-        const body = responseRecord(await apiFetch(video.videoUrl + (video.videoUrl.includes('?') ? '&' : '?') + 'preview=1', {signal: controller.signal}, false))
-        if (attempt !== generation) return
+        const native = Boolean(el.canPlayType('application/vnd.apple.mpegurl') || el.canPlayType('application/x-mpegURL'))
+        // The signed preview response and the player module are independent.
+        const [response, module] = await Promise.all([
+          apiFetch(video.videoUrl + (video.videoUrl.includes('?') ? '&' : '?') + 'preview=1', { signal: controller.signal }, false),
+          native ? Promise.resolve(null) : import('hls.js'),
+        ])
+        if (attempt !== generation || disposed) return
+        const body = responseRecord(response)
         if (body.preview !== true || typeof body.manifestUrl !== 'string') throw new Error('Preview unavailable')
         const base = apiBaseUrl()
         if (!base) throw new Error('Preview service unavailable')
         const url = new URL(body.manifestUrl, base)
         if (url.origin !== new URL(base).origin) throw new Error('Invalid preview origin')
-        if (el.canPlayType('application/vnd.apple.mpegurl')) {
+        if (native) {
           el.src = url.href
           await el.play()
         } else {
-          const {default: Hls} = await import('hls.js')
-          if (attempt !== generation) return
-          if (!Hls.isSupported()) throw new Error('Preview unsupported')
-          hls = new Hls({maxBufferLength: 8, maxMaxBufferLength: 15})
-          hls.on(Hls.Events.ERROR, (_event, data) => {if (data.fatal && attempt === generation) finish()})
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {if (attempt === generation) void el.play().catch(() => {if (attempt === generation) finish()})})
+          const Hls = module?.default
+          if (!Hls?.isSupported()) throw new Error('Preview unsupported')
+          hls = new Hls({ maxBufferLength: 4, maxMaxBufferLength: 8 })
+          hls.on(Hls.Events.ERROR, (_event, data) => { if (data.fatal && attempt === generation) finish() })
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (attempt === generation) void el.play().catch(() => { if (attempt === generation) finish() })
+          })
           hls.loadSource(url.href)
           hls.attachMedia(el)
         }
-      } catch {if (attempt === generation) finish()}
+      } catch {
+        if (attempt === generation) finish()
+      }
+    }
+
+    const schedule = () => {
+      if (disposed || playing || finished || !visible || document.hidden || activeFeedPreview || startTimer !== undefined) return
+      // Let scrolling settle before downloading a preview.
+      startTimer = setTimeout(() => { startTimer = undefined; void start() }, 500)
     }
     const observer = new IntersectionObserver(entries => {
-      visible = entries[0]?.intersectionRatio >= 0.7
-      if (visible) void start()
-      else {finished = false; stop()}
-    }, {threshold: [0, 0.7]})
-    const visibility = () => {if (document.hidden) stop(); else void start()}
-    const available = () => {void start()}
+      visible = (entries[0]?.intersectionRatio ?? 0) >= 0.7
+      if (visible) schedule()
+      else { finished = false; stop() }
+    }, { threshold: [0, 0.7] })
+    const visibility = () => { if (document.hidden) stop(); else schedule() }
     const onPlaying = () => {
-      if (activeFeedPreview !== el) {stop(); return}
-      clearTimeout(startupTimeout)
-      startupTimeout = undefined
-      if (timeout === undefined) timeout = setTimeout(finish, 15000)
+      if (activeFeedPreview !== el) { stop(); return }
+      clearTimeout(startupTimer)
+      startupTimer = undefined
+      if (playbackTimer === undefined) playbackTimer = setTimeout(finish, maxSeconds * 1000)
       el.style.opacity = '1'
     }
-    const finish = () => {finished = true; stop()}
-    const onTimeUpdate = () => {if (el.currentTime >= 15) finish()}
+    const onTimeUpdate = () => { if (el.currentTime >= maxSeconds) finish() }
+
     observer.observe(el)
     document.addEventListener('visibilitychange', visibility)
-    document.addEventListener('loop-preview-available', available)
+    document.addEventListener('loop-preview-available', schedule)
     el.addEventListener('playing', onPlaying)
     el.addEventListener('loop-preview-stop', stop)
     el.addEventListener('ended', finish)
     el.addEventListener('timeupdate', onTimeUpdate)
-    return () => {observer.disconnect(); document.removeEventListener('visibilitychange', visibility); document.removeEventListener('loop-preview-available', available); el.removeEventListener('playing', onPlaying); el.removeEventListener('loop-preview-stop', stop); el.removeEventListener('ended', finish); el.removeEventListener('timeupdate', onTimeUpdate); stop()}
-  }, [video.id, video.videoUrl, video.isDemo, enabled])
-  return <video ref={ref} data-feed-preview="" muted playsInline preload="none" aria-hidden="true" style={{position:'absolute', inset:0, width:'100%', height:'100%', objectFit:'cover', opacity:0, pointerEvents:'none'}} />
+    return () => {
+      disposed = true
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', visibility)
+      document.removeEventListener('loop-preview-available', schedule)
+      el.removeEventListener('playing', onPlaying)
+      el.removeEventListener('loop-preview-stop', stop)
+      el.removeEventListener('ended', finish)
+      el.removeEventListener('timeupdate', onTimeUpdate)
+      stop()
+    }
+  }, [video.id, video.videoUrl, video.isDemo, enabled, maxSeconds])
+
+  return <video ref={ref} data-feed-preview="" muted playsInline preload="none" aria-hidden="true" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0, pointerEvents: 'none' }} />
 }
 
 function VideoPlayer({
@@ -786,6 +826,8 @@ function App() {
   const commentsRequestRef = useRef(0)
 
   const signedIn = Boolean(session?.user)
+  const isExplore = activeNav === 'Explore'
+  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || reportingVideo || profileEditorOpen || creatorDashboardOpen || menuOpen || publicCreatorStatus !== 'idle')
 
   useEffect(() => {
     if (!activeStory) return
@@ -1023,25 +1065,6 @@ function App() {
     })
   }, [activeCategory, activeFilter, activeNav, feedVideos, followingIds, search, watchHistoryIds])
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return
-    const links: HTMLLinkElement[] = []
-    for (const video of filteredVideos.slice(0, 4)) {
-      if (!video.thumbnail) continue
-      const existing = [...document.querySelectorAll('link[rel="preload"][as="image"]')]
-        .some((link) => (link as HTMLLinkElement).href === video.thumbnail)
-      if (existing) continue
-      const link = document.createElement('link')
-      link.rel = 'preload'
-      link.as = 'image'
-      link.href = video.thumbnail
-      document.head.appendChild(link)
-      links.push(link)
-    }
-    return () => {
-      links.forEach((link) => link.remove())
-    }
-  }, [filteredVideos])
 
   const categoryOptions = useMemo(
     () => [...new Set(feedVideos.map((video) => video.tag).filter(Boolean))].sort(),
@@ -1512,6 +1535,7 @@ function App() {
     }
     setActiveNav(label)
     if (label === 'Explore' || label === 'For you') setActiveFilter('For you')
+    if (label !== activeNav && (label === 'Explore' || activeNav === 'Explore')) window.scrollTo(0, 0)
     setMenuOpen(false)
   }
 
@@ -2055,7 +2079,7 @@ function App() {
           <span className="brand-mark"><Play size={14} fill="currentColor" /></span>
           <span>loop<span className="brand-period">.</span></span>
         </a>
-        <label className="search-box">
+        {!isExplore && <label className="search-box">
           <Search size={17} />
           <input
             ref={searchInputRef}
@@ -2066,7 +2090,7 @@ function App() {
             onChange={(event) => setSearch(event.target.value)}
           />
           <kbd>⌘ K</kbd>
-        </label>
+        </label>}
         <div className="topbar-actions">
           {signedIn ? (
             <>
@@ -2097,7 +2121,7 @@ function App() {
         </div>
       </header>
 
-      <div className="workspace">
+      <div className={`workspace${isExplore ? ' workspace-explore' : ''}`}>
         <aside className={`sidebar ${menuOpen ? 'sidebar-open' : ''}`}>
           <div className="sidebar-scroll">
             <div className="sidebar-label">MENU</div>
@@ -2194,7 +2218,16 @@ function App() {
           </div>
         </aside>
 
-        <main className="feed-column">
+        <main className={`feed-column${isExplore ? ' explore-column' : ''}`}>
+          {isExplore ? (
+            <div className="explore-header">
+              <h1>Explore</h1>
+              <label className="explore-search">
+                <Search size={18} aria-hidden="true" />
+                <input ref={searchInputRef} type="search" placeholder="Search videos and creators" aria-label="Search videos and creators" value={search} onChange={(event) => setSearch(event.target.value)} />
+              </label>
+            </div>
+          ) : (<>
           <div className="feed-header">
             <div>
               <div className="eyebrow"><span className="eyebrow-dot" /> YOUR DAILY DOSE OF GOOD</div>
@@ -2232,14 +2265,15 @@ function App() {
               {storyStatus === 'ready' && storyFeed.length === 0 && <span className="story-state">No active stories yet.</span>}
             </div>
           </section>
+          </>)}
 
-          <section className="feed-section">
-            <div className="section-heading feed-section-heading">
+          <section className="feed-section" aria-label={isExplore ? 'Explore videos' : 'Video feed'}>
+            {!isExplore && <div className="section-heading feed-section-heading">
               <div><h2>Your feed</h2><span className="feed-count">Fresh picks, just for you</span></div>
               <button type="button" className="feed-sort" onClick={() => setToast('Your feed is sorted by newest picks.')}>
                 <Sparkles size={14} /> For you <ChevronDown size={14} />
               </button>
-            </div>
+            </div>}
             <div className="filter-row" role="tablist" aria-label="Filter videos">
               {['For you', 'Short videos', 'Full length'].map((filter) => (
                 <button
@@ -2293,13 +2327,26 @@ function App() {
                 Preview content only. Connect Supabase and apply the database migrations to load real videos and enable social actions.
               </p>
             )}
-            {feedStatus !== 'loading' && feedStatus !== 'error' && filteredVideos.length ? (
+            {feedStatus !== 'loading' && feedStatus !== 'error' && filteredVideos.length ? (isExplore ? (
+              <div className="explore-grid">
+                {filteredVideos.map((video, index) => (
+                  <button type="button" key={video.id} className="explore-tile" onClick={() => setActiveVideo(video)} aria-label={`Play ${video.title}, ${video.views} views${video.visibility === 'exclusive' ? ', exclusive video' : ''}`}>
+                    {video.thumbnail && <img src={video.thumbnail} alt="" loading={index < 3 ? 'eager' : 'lazy'} decoding="async" fetchPriority={index === 0 ? 'high' : 'auto'} />}
+                    {index % 4 === 0 && <FeedPreview video={video} enabled={previewEnabled} maxSeconds={8} />}
+                    <span className="explore-tile-shade" aria-hidden="true" />
+                    <span className="explore-tile-type" aria-hidden="true">{video.visibility === 'exclusive' ? <LockKeyhole size={15} /> : <Play size={15} fill="currentColor" />}</span>
+                    <span className="explore-tile-meta"><Play size={12} fill="currentColor" aria-hidden="true" /> {video.views}<span className="explore-duration">{video.duration}</span></span>
+                    <span className="explore-tile-title">{video.title}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
               <div className="video-feed">
                 {filteredVideos.map((video, index) => (
                   <article className="video-card" key={video.id}>
                     <button className="video-cover" type="button" onClick={() => setActiveVideo(video)} aria-label={`Play ${video.title}`}>
-                      {video.thumbnail && <img src={video.thumbnail} alt="" loading={index > 0 ? 'lazy' : 'eager'} />}
-                      <FeedPreview video={video} enabled={!activeVideo} />
+                      {video.thumbnail && <img src={video.thumbnail} alt="" loading={index > 0 ? 'lazy' : 'eager'} decoding="async" fetchPriority={index === 0 ? 'high' : 'auto'} />}
+                      <FeedPreview video={video} enabled={previewEnabled} />
                       <span className="cover-gradient" />
                       <span className="video-format">{video.format === 'short' ? 'SHORT' : 'FULL VIDEO'} <span>·</span> {video.duration}</span>
                       {video.visibility === 'exclusive' && <span className="exclusive-badge"><LockKeyhole size={11} /> EXCLUSIVE</span>}
@@ -2393,7 +2440,7 @@ function App() {
                   </article>
                 ))}
               </div>
-            ) : feedStatus === 'ready' ? (
+            )) : feedStatus === 'ready' ? (
               <div className="empty-state">
                 <Search size={23} />
                 <h3>{feedVideos.length ? 'No videos found' : 'No videos yet'}</h3>
@@ -2413,7 +2460,7 @@ function App() {
           </section>
         </main>
 
-        <aside className="right-rail">
+        {!isExplore && <aside className="right-rail">
           <div className="rail-card welcome-card">
             <div className="welcome-orbit"><Play size={16} fill="currentColor" /></div>
             <div className="welcome-copy">
@@ -2463,7 +2510,7 @@ function App() {
             <span>About · Community · Privacy · Terms</span>
             <span>© 2026 loop. All rights reserved.</span>
           </div>
-        </aside>
+        </aside>}
       </div>
 
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
@@ -2946,7 +2993,7 @@ function App() {
         </div>
       )}
 
-      {chat && session?.user.id && <Chat userId={session.user.id} recipient={chat.recipient} sharedUrl={chat.sharedUrl} onClose={() => setChat(null)} />}
+      {chat && session?.user.id && <Suspense fallback={<div className="overlay" role="status"><div className="empty-state chat-loading"><span className="loading-spinner" /> Loading messages… <button type="button" className="text-button" onClick={() => setChat(null)}>Close</button></div></div>}><Chat userId={session.user.id} recipient={chat.recipient} sharedUrl={chat.sharedUrl} onClose={() => setChat(null)} /></Suspense>}
 
       {activeVideo && (
         <VideoPlayer
