@@ -35,3 +35,61 @@ create policy chat_participant_read on public.chat_conversations for select to a
 create policy chat_message_read on public.chat_messages for select to authenticated using (exists (select 1 from public.chat_conversations c where c.id=conversation_id and (select auth.uid()) in (c.requester_id,c.recipient_id)));
 -- Writes to conversations and messages intentionally disabled until transactional
 -- request, acceptance, block and rate-limit enforcement RPCs are implemented.
+
+-- Serialize writes per participant pair, including block changes.
+create function public.chat_pair_lock(a uuid,b uuid) returns void
+language sql set search_path='' as $$
+ select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(least(a,b)::text || greatest(a,b)::text,0));
+$$;
+revoke all on function public.chat_pair_lock(uuid,uuid) from public,anon,authenticated;
+create function public.chat_block_lock() returns trigger language plpgsql set search_path='' as $$
+begin
+ if tg_op='DELETE' then perform public.chat_pair_lock(old.blocker_id,old.blocked_id); return old; end if;
+ perform public.chat_pair_lock(new.blocker_id,new.blocked_id); return new;
+end $$;
+create trigger chat_block_serial before insert or delete on public.chat_blocks for each row execute function public.chat_block_lock();
+create function public.chat_start(p_recipient uuid) returns uuid
+language plpgsql security definer set search_path='' as $$
+declare me uuid := auth.uid(); cid uuid; mutual boolean;
+begin
+ if me is null or p_recipient is null or me=p_recipient then raise exception 'Invalid recipient'; end if;
+ perform public.chat_pair_lock(me,p_recipient);
+ if exists(select 1 from public.chat_blocks where (blocker_id=me and blocked_id=p_recipient) or (blocker_id=p_recipient and blocked_id=me)) then raise exception 'Messaging unavailable'; end if;
+ select id into cid from public.chat_conversations where least(requester_id,recipient_id)=least(me,p_recipient) and greatest(requester_id,recipient_id)=greatest(me,p_recipient);
+ if cid is not null then return cid; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('chat-start:'||me::text,0));
+ if (select count(*) from public.chat_conversations where requester_id=me and created_at>now()-interval '1 hour')>=10 then raise exception 'Too many requests'; end if;
+ mutual := exists(select 1 from public.follows where follower_id=me and followed_id=p_recipient) and exists(select 1 from public.follows where follower_id=p_recipient and followed_id=me);
+ insert into public.chat_conversations(requester_id,recipient_id,status) values(me,p_recipient,case when mutual then 'accepted' else 'pending' end) returning id into cid;
+ return cid;
+end $$;
+create function public.chat_respond(p_conversation uuid,p_accept boolean) returns void
+language plpgsql security definer set search_path='' as $$
+declare me uuid:=auth.uid(); other uuid;
+begin
+ select requester_id into other from public.chat_conversations where id=p_conversation and recipient_id=me;
+ if other is null or p_accept is null then raise exception 'Request unavailable'; end if;
+ perform public.chat_pair_lock(me,other);
+ if p_accept and exists(select 1 from public.chat_blocks where (blocker_id=me and blocked_id=other) or (blocker_id=other and blocked_id=me)) then raise exception 'Messaging unavailable'; end if;
+ update public.chat_conversations set status=case when p_accept then 'accepted' else 'declined' end where id=p_conversation and recipient_id=me and status='pending';
+ if not found then raise exception 'Request unavailable'; end if;
+end $$;
+create function public.chat_send(p_conversation uuid,p_body text) returns uuid
+language plpgsql security definer set search_path='' as $$
+declare me uuid:=auth.uid(); c public.chat_conversations%rowtype; other uuid; mid uuid;
+begin
+ if me is null or p_body is null or char_length(trim(p_body)) not between 1 and 2000 then raise exception 'Invalid message'; end if;
+ select * into c from public.chat_conversations where id=p_conversation and me in (requester_id,recipient_id);
+ if not found then raise exception 'Conversation unavailable'; end if;
+ other:=case when c.requester_id=me then c.recipient_id else c.requester_id end;
+ perform public.chat_pair_lock(me,other);
+ select * into c from public.chat_conversations where id=p_conversation;
+ if exists(select 1 from public.chat_blocks where (blocker_id=me and blocked_id=other) or (blocker_id=other and blocked_id=me)) then raise exception 'Messaging unavailable'; end if;
+ if c.status<>'accepted' and not (c.status='pending' and c.requester_id=me and not exists(select 1 from public.chat_messages where conversation_id=c.id)) then raise exception 'Message request not accepted'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('chat-send:'||me::text,0));
+ if (select count(*) from public.chat_messages where sender_id=me and created_at>now()-interval '1 minute')>=30 then raise exception 'Too many messages'; end if;
+ insert into public.chat_messages(conversation_id,sender_id,body) values(c.id,me,trim(p_body)) returning id into mid;
+ return mid;
+end $$;
+revoke all on function public.chat_start(uuid),public.chat_respond(uuid,boolean),public.chat_send(uuid,text) from public,anon,authenticated;
+grant execute on function public.chat_start(uuid),public.chat_respond(uuid,boolean),public.chat_send(uuid,text) to authenticated;
