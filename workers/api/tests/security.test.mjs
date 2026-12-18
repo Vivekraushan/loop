@@ -165,3 +165,114 @@ test('playback returns before analytics completes and preserves authorized manif
   assert.equal(writeCount, 2)
   assert.equal(pending.length, 2)
 })
+
+test('media skips only redundant purchase lookups and rechecks revocation on exclusive full assets', async (t) => {
+  const { registerHooks } = await import('node:module')
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.endsWith('/src/index.ts') &&
+          (specifier === './shared' || specifier === './media-authorization')) {
+        return nextResolve(specifier + '.ts', context)
+      }
+      return nextResolve(specifier, context)
+    },
+  })
+  let worker
+  try {
+    worker = (await import('../src/index.ts')).default
+  } finally {
+    hook.deregister()
+  }
+  const videoId = 'd69afff2-15ef-4950-ba61-5ac0a60e76e9'
+  const owner = '8ab22a82-7447-4bde-92aa-eeb78e84f448'
+  const buyer = 'c27ce15c-46ef-412b-8417-a35221d70caf'
+  const video = {
+    id: videoId, creator_id: owner, status: 'ready', visibility: 'public',
+    hls_key: 'videos/test/full/master.m3u8', preview_key: 'videos/test/preview/index.m3u8',
+    poster_key: 'videos/test/poster.jpg', source_key: null,
+    format: 'short', duration_seconds: 60, preview_seconds: 15, price_minor: null,
+  }
+  let entitled = true
+  let lookupCount = 0
+  let mediaReads = 0
+  const env = {
+    SUPABASE_URL: 'https://supabase.test', SUPABASE_ANON_KEY: 'fixture-only',
+    SUPABASE_SERVICE_ROLE_KEY: 'fixture-only',
+    PLAYBACK_TOKEN_SECRET: 'fixture-signing-key-32-characters-only',
+    RATE_LIMITER: { limit: async () => ({ success: true }) },
+    MEDIA: { get: async () => {
+      mediaReads++
+      return { body: new Response('#EXTM3U\n#EXTINF:4,\nsegment_00000.ts\n#EXT-X-ENDLIST').body }
+    } },
+  }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).endsWith('/auth/v1/user')) {
+      const identity = new Headers(init.headers).get('Authorization')?.slice(7)
+      assert.ok(identity === owner || identity === buyer)
+      return Response.json({ id: identity })
+    }
+    if (String(url).includes('/rest/v1/videos?')) return Response.json([video])
+    if (String(url).includes('/rest/v1/video_entitlements?')) {
+      lookupCount++
+      assert.match(String(url), /revoked_at=is.null/)
+      return Response.json(entitled ? [{ buyer_id: buyer }] : [])
+    }
+    if (String(url).endsWith('/rest/v1/video_view_events')) return new Response(null, { status: 201 })
+    throw new Error('Unexpected test network request: ' + url)
+  })
+  const pending = []
+  const ctx = { waitUntil: promise => pending.push(promise) }
+  async function init(identity, preview = false) {
+    const res = await worker.fetch(new Request('https://api.test/v1/videos/' + videoId + '/playback' + (preview ? '?preview=1' : ''),
+      { headers: identity ? { Authorization: 'Bearer ' + identity } : {} }), env, ctx)
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+  async function asset(manifest, status = 200) {
+    const res = await worker.fetch(new Request(manifest.manifestUrl), env, ctx)
+    assert.equal(res.status, status)
+    if (status === 200) {
+      const content = await res.text()
+      assert.match(content, /segment_00000\.ts\?token=/)
+      return content.split('\n').find(line => line.startsWith('https://'))
+    }
+    return (await res.json()).code
+  }
+  const publicFull = await init(buyer)
+  assert.equal(publicFull.preview, false)
+  await asset(publicFull)
+  assert.equal(lookupCount, 0)
+
+  video.visibility = 'exclusive'
+  entitled = false
+  // A token minted before the visibility change cannot bypass the current policy.
+  assert.equal(await asset(publicFull, 403), 'purchase_required')
+  assert.equal(lookupCount, 1)
+  const exclusivePreview = await init(buyer, true)
+  assert.equal(exclusivePreview.preview, true)
+  const previewSegment = await asset(exclusivePreview)
+  assert.equal(lookupCount, 1)
+  const segmentReply = await worker.fetch(new Request(previewSegment), env, ctx)
+  assert.equal(segmentReply.status, 200)
+  assert.equal(lookupCount, 1)
+  const ownerFull = await init(owner)
+  await asset(ownerFull)
+  assert.equal(lookupCount, 1)
+
+  entitled = true
+  const purchasedFull = await init(buyer)
+  assert.equal(purchasedFull.preview, false)
+  const boughtSegment = await asset(purchasedFull)
+  assert.equal(lookupCount, 3)
+  const before = mediaReads
+  entitled = false
+  const denied = await worker.fetch(new Request(boughtSegment), env, ctx)
+  assert.equal(denied.status, 403)
+  assert.equal(lookupCount, 4)
+  assert.equal(mediaReads, before)
+  video.preview_key = 'videos/test/preview-new/index.m3u8'
+  assert.equal(await asset(exclusivePreview, 401), 'invalid_playback_token')
+  video.status = 'failed'
+  assert.equal(await asset(ownerFull, 404), 'video_not_ready')
+  await Promise.all(pending)
+})
