@@ -21,7 +21,6 @@ export interface R2MultipartUpload {
   uploadPart(partNumber: number, body: ReadableStream<Uint8Array> | ArrayBuffer): Promise<UploadedPart>
   complete(parts: UploadedPart[]): Promise<void>
   abort(): Promise<void>
-  listParts(): Promise<UploadedPart[]>
 }
 
 export interface R2Bucket {
