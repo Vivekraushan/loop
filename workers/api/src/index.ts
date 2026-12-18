@@ -731,7 +731,9 @@ async function putUploadPart(
   const multipart = mediaBucket(env).resumeMultipartUpload(upload.source_key, upload.multipart_upload_id)
   // Pass a known-length ArrayBuffer to R2. A newly wrapped ReadableStream has
   // no declared length and is rejected by the Workers R2 multipart API.
-  const part = await multipart.uploadPart(partNumber, bytes.buffer)
+  const body = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(body).set(bytes)
+  const part = await multipart.uploadPart(partNumber, body)
   return jsonResponse(request, env, 200, { partNumber: part.partNumber, etag: part.etag, size: part.size })
 }
 
