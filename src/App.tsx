@@ -328,9 +328,15 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
     let playing = false
     let finished = false
     let timeout: ReturnType<typeof setTimeout> | undefined
+    let startupTimeout: ReturnType<typeof setTimeout> | undefined
     const stop = () => {
       generation++
-      if (activeFeedPreview === el) activeFeedPreview = null
+      if (activeFeedPreview === el) {
+        activeFeedPreview = null
+        queueMicrotask(() => document.dispatchEvent(new Event('loop-preview-available')))
+      }
+      clearTimeout(startupTimeout)
+      startupTimeout = undefined
       clearTimeout(timeout)
       timeout = undefined
       playing = false
@@ -348,6 +354,7 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
       playing = true
       const attempt = ++generation
       controller = new AbortController()
+      startupTimeout = setTimeout(() => {if (attempt === generation) finish()}, 15000)
       try {
         const body = responseRecord(await apiFetch(video.videoUrl + (video.videoUrl.includes('?') ? '&' : '?') + 'preview=1', {signal: controller.signal}, false))
         if (attempt !== generation) return
@@ -364,12 +371,12 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
           if (attempt !== generation) return
           if (!Hls.isSupported()) throw new Error('Preview unsupported')
           hls = new Hls({maxBufferLength: 8, maxMaxBufferLength: 15})
-          hls.on(Hls.Events.ERROR, (_event, data) => {if (data.fatal && attempt === generation) stop()})
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {if (attempt === generation) void el.play().catch(() => {if (attempt === generation) stop()})})
+          hls.on(Hls.Events.ERROR, (_event, data) => {if (data.fatal && attempt === generation) finish()})
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {if (attempt === generation) void el.play().catch(() => {if (attempt === generation) finish()})})
           hls.loadSource(url.href)
           hls.attachMedia(el)
         }
-      } catch {if (attempt === generation) stop()}
+      } catch {if (attempt === generation) finish()}
     }
     const observer = new IntersectionObserver(entries => {
       visible = entries[0]?.intersectionRatio >= 0.7
@@ -377,8 +384,11 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
       else {finished = false; stop()}
     }, {threshold: [0, 0.7]})
     const visibility = () => {if (document.hidden) stop(); else void start()}
+    const available = () => {void start()}
     const onPlaying = () => {
       if (activeFeedPreview !== el) {stop(); return}
+      clearTimeout(startupTimeout)
+      startupTimeout = undefined
       if (timeout === undefined) timeout = setTimeout(finish, 15000)
       el.style.opacity = '1'
     }
@@ -386,11 +396,12 @@ function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
     const onTimeUpdate = () => {if (el.currentTime >= 15) finish()}
     observer.observe(el)
     document.addEventListener('visibilitychange', visibility)
+    document.addEventListener('loop-preview-available', available)
     el.addEventListener('playing', onPlaying)
     el.addEventListener('loop-preview-stop', stop)
     el.addEventListener('ended', finish)
     el.addEventListener('timeupdate', onTimeUpdate)
-    return () => {observer.disconnect(); document.removeEventListener('visibilitychange', visibility); el.removeEventListener('playing', onPlaying); el.removeEventListener('loop-preview-stop', stop); el.removeEventListener('ended', finish); el.removeEventListener('timeupdate', onTimeUpdate); stop()}
+    return () => {observer.disconnect(); document.removeEventListener('visibilitychange', visibility); document.removeEventListener('loop-preview-available', available); el.removeEventListener('playing', onPlaying); el.removeEventListener('loop-preview-stop', stop); el.removeEventListener('ended', finish); el.removeEventListener('timeupdate', onTimeUpdate); stop()}
   }, [video.id, video.videoUrl, video.isDemo, enabled])
   return <video ref={ref} data-feed-preview="" muted playsInline preload="none" aria-hidden="true" style={{position:'absolute', inset:0, width:'100%', height:'100%', objectFit:'cover', opacity:0, pointerEvents:'none'}} />
 }
