@@ -22,7 +22,6 @@ import {
 } from './shared'
 import {
   canReadMediaAsset,
-  multipartPartsMatchReservation,
   paymentsEnabled,
   playbackModeForViewer,
 } from './media-authorization'
@@ -686,7 +685,6 @@ async function getUpload(request: Request, env: Env, uploadId: string): Promise<
   await enforceRateLimit(request, env, 'upload-status', user.id)
   const upload = await loadUpload(env, uploadId, user.id)
   await expireIncompleteUpload(env, upload)
-  let parts: UploadedPart[] = []
   let status = upload.status
   if (upload.status === 'uploading') {
     const completedObject = await mediaBucket(env).head(upload.source_key)
@@ -695,15 +693,16 @@ async function getUpload(request: Request, env: Env, uploadId: string): Promise<
         throw new ApiError('The completed upload size does not match its reservation.', 409, 'upload_size_mismatch')
       }
       status = 'uploaded'
-    } else {
-      parts = await mediaBucket(env).resumeMultipartUpload(upload.source_key, upload.multipart_upload_id).listParts()
     }
   }
+  // The Workers R2MultipartUpload API cannot enumerate uploaded parts.
+  // Returning an empty list makes the client safely resend parts when resuming;
+  // R2 replaces a repeated part number and validates ETags at completion.
   return jsonResponse(request, env, 200, {
     uploadId: upload.id,
     videoId: upload.video_id,
     status,
-    parts: parts.map(({ partNumber, etag, size }) => ({ partNumber, etag, size })),
+    parts: [],
   })
 }
 
@@ -727,8 +726,14 @@ async function putUploadPart(
     throw new ApiError('Each upload part must be no larger than 100 MB.')
   }
   if (!request.body) throw new ApiError('Upload part body is missing.')
+  const bytes = await readLimitedBody(request, 100 * 1024 * 1024)
+  if (bytes.byteLength === 0) throw new ApiError('Upload part body is empty.')
   const multipart = mediaBucket(env).resumeMultipartUpload(upload.source_key, upload.multipart_upload_id)
-  const part = await multipart.uploadPart(partNumber, limitStream(request.body, 100 * 1024 * 1024))
+  // Pass a known-length ArrayBuffer to R2. A newly wrapped ReadableStream has
+  // no declared length and is rejected by the Workers R2 multipart API.
+  const body = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(body).set(bytes)
+  const part = await multipart.uploadPart(partNumber, body)
   return jsonResponse(request, env, 200, { partNumber: part.partNumber, etag: part.etag, size: part.size })
 }
 
@@ -769,11 +774,13 @@ async function completeVideoUpload(request: Request, env: Env, uploadId: string)
       }
     } else {
       const suppliedParts = parseParts(data.parts)
-      const multipart = bucket.resumeMultipartUpload(upload.source_key, upload.multipart_upload_id)
-      const uploadedParts = await multipart.listParts()
-      if (!multipartPartsMatchReservation(uploadedParts, suppliedParts, upload.total_bytes)) {
-        throw new ApiError('Some upload parts are missing or have changed. Resume the upload and try again.', 409, 'parts_mismatch')
+      const expectedPartCount = Math.ceil(upload.total_bytes / (16 * 1024 * 1024))
+      if (suppliedParts.length !== expectedPartCount) {
+        throw new ApiError('Some upload parts are missing. Resume the upload and try again.', 409, 'parts_mismatch')
       }
+      // R2's complete() validates the supplied part numbers and ETags. The
+      // final object-size check below verifies the reserved byte total.
+      const multipart = bucket.resumeMultipartUpload(upload.source_key, upload.multipart_upload_id)
       await multipart.complete(suppliedParts)
     }
   } else if (!['uploaded', 'processing'].includes(upload.status)) {

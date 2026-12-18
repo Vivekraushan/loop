@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: loop-transcoder-staging
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: staging-environment-upload-fix
+    rootDir: workers/transcoder
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: R2_ACCOUNT_ID
+        value: "249378bf99173b9b91ba2c06e5061ae0"
+      - key: R2_BUCKET_NAME
+        value: "loop-media-staging"
+      - key: API_CALLBACK_ORIGIN
+        sync: false
+      - key: PROCESSOR_SHARED_SECRET
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
