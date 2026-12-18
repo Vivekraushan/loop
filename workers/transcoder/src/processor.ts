@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 
 type VideoJob = {
   jobId: string
@@ -51,7 +51,8 @@ const s3 = new S3Client({
 })
 
 const port = Number(process.env.PORT ?? 8080)
-const concurrencyLimit = Math.max(1, Number(process.env.MAX_CONCURRENT_JOBS ?? 1))
+// Keep transcoding concurrency hard-capped at one job to protect the low-cost deployment.
+const concurrencyLimit = 1
 const activeJobs = new Set<string>()
 
 function hmac(value: string): string {
@@ -352,6 +353,27 @@ async function uploadDirectory(localDirectory: string, objectPrefix: string): Pr
   }
 }
 
+async function deleteOutputPrefix(prefix: string): Promise<void> {
+  let continuationToken: string | undefined
+  do {
+    const page = await s3.send(new ListObjectsV2Command({
+      Bucket: bucketName,
+      Prefix: prefix,
+      ContinuationToken: continuationToken,
+    }))
+    const objects = (page.Contents ?? []).flatMap((object) =>
+      object.Key ? [{ Key: object.Key }] : []
+    )
+    if (objects.length > 0) {
+      await s3.send(new DeleteObjectsCommand({
+        Bucket: bucketName,
+        Delete: { Objects: objects, Quiet: true },
+      }))
+    }
+    continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined
+  } while (continuationToken)
+}
+
 async function postCallback(url: string, body: string): Promise<void> {
   const signature = hmac(body)
   let lastError: unknown
@@ -385,23 +407,28 @@ async function processJob(job: VideoJob): Promise<void> {
     const sourcePath = join(temporaryDirectory, 'source')
     const response = await s3.send(new GetObjectCommand({ Bucket: bucketName, Key: job.sourceKey }))
     if (!response.Body || !('pipe' in response.Body)) throw new Error('Source object is not a readable stream')
-    if (typeof response.ContentLength === 'number' && response.ContentLength > 2 * 1024 * 1024 * 1024) {
-      throw new Error('Source object exceeds the upload limit')
+    const MAX_SOURCE_BYTES = 500 * 1024 * 1024
+    if (typeof response.ContentLength === 'number' && response.ContentLength > MAX_SOURCE_BYTES) {
+      throw new Error('Source object exceeds the 500 MB upload limit')
     }
     await pipeline(response.Body as Readable, createWriteStream(sourcePath))
     const sourceStats = await stat(sourcePath)
-    if (sourceStats.size < 1 || sourceStats.size > 2 * 1024 * 1024 * 1024) throw new Error('Invalid source object size')
+    if (sourceStats.size < 1 || sourceStats.size > MAX_SOURCE_BYTES) throw new Error('Invalid source object size')
 
     const { durationSeconds, width, height } = await inspectVideo(sourcePath, job.metadata.format)
     const fullDirectory = join(temporaryDirectory, 'full')
     const previewDirectory = join(temporaryDirectory, 'preview')
     await Promise.all([mkdir(fullDirectory), mkdir(previewDirectory)])
+    const MAX_OUTPUT_RESOLUTION = 1080
     const ladders = [
       { resolution: 360, bitrateKbps: 800 },
       { resolution: 480, bitrateKbps: 1400 },
       { resolution: 720, bitrateKbps: 2800 },
       { resolution: 1080, bitrateKbps: 5000 },
-    ].filter((rendition) => Math.min(width, height) >= rendition.resolution)
+    ].filter((rendition) =>
+      rendition.resolution <= MAX_OUTPUT_RESOLUTION &&
+      Math.min(width, height) >= rendition.resolution
+    )
     const outputs = []
     for (const rendition of ladders) {
       const outputPath = join(fullDirectory, `${rendition.resolution}p`)
@@ -466,6 +493,11 @@ async function processJob(job: VideoJob): Promise<void> {
     await postCallback(job.callbackUrl, completion)
   } catch (error: unknown) {
     console.error('Video transcode failed', error instanceof Error ? error.name : 'unknown')
+    try {
+      await deleteOutputPrefix(job.outputPrefix)
+    } catch {
+      console.error('Could not clean partial R2 outputs', job.jobId)
+    }
     try {
       await reportFailure(job, 'transcode_failed')
     } catch {

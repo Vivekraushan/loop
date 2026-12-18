@@ -589,8 +589,10 @@ async function enforceUploadQuota(env: Env, userId: string, requestedBytes: numb
     }
     return total + row.total_bytes
   }, 0)
-  if (activeBytes + requestedBytes > 5 * 1024 * 1024 * 1024) {
-    throw new ApiError('Active uploads cannot reserve more than 5 GB at a time.', 429, 'upload_quota_exceeded')
+  // Three active uploads at the 500 MB per-file ceiling reserve at most 1.5 GB.
+  const MAX_ACTIVE_UPLOAD_BYTES = 3 * 500 * 1024 * 1024
+  if (activeBytes + requestedBytes > MAX_ACTIVE_UPLOAD_BYTES) {
+    throw new ApiError('Active uploads cannot reserve more than 1.5 GB at a time.', 429, 'upload_quota_exceeded')
   }
 }
 
@@ -635,8 +637,9 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
     throw new ApiError('Preview length must be between 1 second and 2 minutes.')
   }
   if (category.length < 1 || category.length > 48) throw new ApiError('Category must be between 1 and 48 characters.')
-  if (typeof totalBytes !== 'number' || !Number.isInteger(totalBytes) || totalBytes < 1 || totalBytes > 2 * 1024 * 1024 * 1024) {
-    throw new ApiError('Video must be no larger than 2 GB.')
+  const MAX_VIDEO_UPLOAD_BYTES = 500 * 1024 * 1024
+  if (typeof totalBytes !== 'number' || !Number.isSafeInteger(totalBytes) || totalBytes < 1 || totalBytes > MAX_VIDEO_UPLOAD_BYTES) {
+    throw new ApiError('Video must be no larger than 500 MB.', 413, 'payload_too_large')
   }
   const acceptedTypes = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska'])
   if (typeof contentType !== 'string' || !acceptedTypes.has(contentType.toLowerCase())) {
@@ -882,6 +885,18 @@ async function dispatchVideoJob(message: QueueMessage, env: Env): Promise<void> 
   }
 }
 
+async function deleteR2Prefix(env: Env, prefix: string): Promise<void> {
+  const bucket = mediaBucket(env)
+  let cursor: string | undefined
+  do {
+    const page = await bucket.list({ prefix, cursor, limit: 1000 })
+    if (page.objects.length > 0) {
+      await bucket.delete(page.objects.map((object) => object.key))
+    }
+    cursor = page.truncated ? page.cursor : undefined
+  } while (cursor)
+}
+
 async function completeProcessorJob(request: Request, env: Env, jobId: string): Promise<Response> {
   const secret = requiredEnv(env.PROCESSOR_SHARED_SECRET, 'PROCESSOR_SHARED_SECRET')
   const body = await request.text()
@@ -931,6 +946,16 @@ async function completeProcessorJob(request: Request, env: Env, jobId: string): 
       headers: { Prefer: 'return=minimal' },
       body: JSON.stringify({ status: 'failed', error_code: errorCode, completed_at: new Date().toISOString() }),
     })
+
+    // A terminally failed job will not be retried. Remove its source and any
+    // partially uploaded renditions so failed transcodes cannot accumulate in R2.
+    try {
+      await deleteR2Prefix(env, `processed/${video.creator_id}/${video.id}/`)
+      await mediaBucket(env).delete(upload.source_key)
+    } catch (cleanupError) {
+      console.error('Failed to clean terminal video processing artifacts', jobId,
+        cleanupError instanceof Error ? cleanupError.name : 'unknown')
+    }
     return jsonResponse(request, env, 200, { accepted: true })
   }
 
