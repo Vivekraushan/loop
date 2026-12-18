@@ -155,6 +155,12 @@ export async function loadPublicFeed(
   return data.map(parseVideo)
 }
 
+export async function loadPublicVideoById(client: SupabaseClient, videoId: string): Promise<PublicVideo | null> {
+  const { data, error } = await client.rpc('get_public_video_by_id', { p_video_id: videoId })
+  if (error) throw new Error('Could not open the shared video.')
+  return Array.isArray(data) && data.length ? parseVideo(data[0]) : null
+}
+
 export async function loadFollowedCreatorIds(
   client: SupabaseClient,
   userId: string,
