@@ -726,8 +726,12 @@ async function putUploadPart(
     throw new ApiError('Each upload part must be no larger than 100 MB.')
   }
   if (!request.body) throw new ApiError('Upload part body is missing.')
+  const bytes = await readLimitedBody(request, 100 * 1024 * 1024)
+  if (bytes.byteLength === 0) throw new ApiError('Upload part body is empty.')
   const multipart = mediaBucket(env).resumeMultipartUpload(upload.source_key, upload.multipart_upload_id)
-  const part = await multipart.uploadPart(partNumber, limitStream(request.body, 100 * 1024 * 1024))
+  // Pass a known-length ArrayBuffer to R2. A newly wrapped ReadableStream has
+  // no declared length and is rejected by the Workers R2 multipart API.
+  const part = await multipart.uploadPart(partNumber, bytes.buffer)
   return jsonResponse(request, env, 200, { partNumber: part.partNumber, etag: part.etag, size: part.size })
 }
 
