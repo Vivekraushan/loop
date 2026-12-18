@@ -302,10 +302,11 @@ async function getPlayback(request: Request, env: Env, videoId: string, ctx: Wor
   const video = await loadVideo(env, videoId)
   if (video.status !== 'ready') throw new ApiError('This video is not ready to play.', 409, 'video_not_ready')
 
-  const entitled = video.visibility === 'exclusive' && user?.id !== video.creator_id && user
+  const previewOnly = new URL(request.url).searchParams.get('preview') === '1'
+  // Explicit previews are never full access, even for an entitled viewer.
+  const entitled = !previewOnly && video.visibility === 'exclusive' && user && user.id !== video.creator_id
     ? await userHasEntitlement(env, user.id, video.id)
     : false
-  const previewOnly = new URL(request.url).searchParams.get('preview') === '1'
   const mode = previewOnly ? 'preview' : playbackModeForViewer(
     video.visibility === 'exclusive' ? 'exclusive' : 'public',
     user?.id ?? null,
@@ -378,7 +379,12 @@ async function getMediaAsset(
   if (!expectedRootKey || claims.rootKey !== expectedRootKey) {
     throw new ApiError('Playback link is no longer valid. Reopen the video.', 401, 'invalid_playback_token')
   }
-  const entitled = claims.userId ? await userHasEntitlement(env, claims.userId, video.id) : false
+  // Only exclusive full media for a non-owner can depend on a purchase.
+  // Continue to load the current video and recheck active purchases for every such asset.
+  const entitled = video.visibility === 'exclusive' && claims.mode === 'full' &&
+    claims.userId && claims.userId !== video.creator_id
+    ? await userHasEntitlement(env, claims.userId, video.id)
+    : false
   if (!canReadMediaAsset(
     video.visibility === 'exclusive' ? 'exclusive' : 'public',
     claims.mode,
