@@ -414,8 +414,93 @@ async function getPoster(request: Request, env: Env, videoId: string): Promise<R
   if (!object?.body) throw new ApiError('Poster not found.', 404, 'not_found')
   const headers = headersForCors(request, env)
   headers.set('Content-Type', contentTypeForAsset(video.poster_key))
+  headers.set('X-Content-Type-Options', 'nosniff')
   headers.set('Cache-Control', 'public, max-age=300')
   return new Response(object.body, { status: 200, headers })
+}
+
+// These limits also bound the cost and decoded size of creator-selected posters.
+const maxPosterBytes = 512 * 1024
+const maxPosterDimension = 1280
+
+function validPosterJpeg(bytes: Uint8Array): boolean {
+  if (bytes.length < 20 || bytes[0] !== 0xff || bytes[1] !== 0xd8 ||
+      bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return false
+  // Require a baseline/progressive JPEG frame header with sane dimensions before
+  // the first scan. This is a structural/size check, not a full image decoder.
+  let offset = 2
+  let foundFrame = false
+  while (offset + 3 < bytes.length) {
+    if (bytes[offset++] !== 0xff) return false
+    while (bytes[offset] === 0xff) offset++
+    const marker = bytes[offset++]
+    if (marker === 0xd9 || marker === 0x00 || marker === 0xd8) return false
+    const length = (bytes[offset] << 8) | bytes[offset + 1]
+    if (length < 2 || offset + length > bytes.length - 2) return false
+    if (marker === 0xc0 || marker === 0xc2) {
+      if (foundFrame || length < 11 || bytes[offset + 2] !== 8) return false
+      const height = (bytes[offset + 3] << 8) | bytes[offset + 4]
+      const width = (bytes[offset + 5] << 8) | bytes[offset + 6]
+      const components = bytes[offset + 7]
+      if (width < 1 || height < 1 || width > maxPosterDimension || height > maxPosterDimension ||
+          ![1, 3].includes(components) || length !== 8 + 3 * components) return false
+      foundFrame = true
+    }
+    if (marker === 0xda) return foundFrame && offset + length < bytes.length - 2
+    offset += length
+  }
+  return false
+}
+
+async function updatePoster(request: Request, env: Env, videoId: string): Promise<Response> {
+  const user = await authUser(request, env)
+  if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
+  await enforceRateLimit(request, env, 'poster-edit', user.id)
+  const video = await loadVideo(env, videoId)
+  if (video.creator_id !== user.id) throw new ApiError('Video not found.', 404, 'not_found')
+  if (video.status !== 'ready' || !video.poster_key) {
+    throw new ApiError('This video is not ready for thumbnail editing.', 409, 'video_not_ready')
+  }
+  const type = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
+  if (type !== 'image/jpeg') throw new ApiError('Thumbnail must be a JPEG image.', 415, 'invalid_poster')
+  const bytes = await readLimitedBody(request, maxPosterBytes)
+  if (!validPosterJpeg(bytes)) throw new ApiError('Thumbnail is invalid or too large.', 400, 'invalid_poster')
+
+  const prefix = `processed/${video.creator_id}/${video.id}/posters/`
+  const version = crypto.randomUUID()
+  const key = `${prefix}${version}.jpg`
+  const buffer = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(buffer).set(bytes)
+  const bucket = mediaBucket(env)
+  await bucket.put(key, buffer, { httpMetadata: { contentType: 'image/jpeg', cacheControl: 'private, max-age=300' } })
+  // Compare-and-swap the existing pointer. A concurrent edit cannot overwrite
+  // the winner's pointer or delete its thumbnail. Keep the original default.
+  let updated: Record<string, unknown>[]
+  try {
+    updated = asRows(await dbRequest(env,
+      `videos?id=eq.${encodeURIComponent(video.id)}&creator_id=eq.${encodeURIComponent(user.id)}&status=eq.ready&poster_key=eq.${encodeURIComponent(video.poster_key)}&select=id`, {
+        method: 'PATCH', headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ poster_key: key }),
+      }))
+  } catch (error: unknown) {
+    // The database might have committed despite a connection failure. Never
+    // delete a potentially referenced object. Log for later orphan cleanup.
+    console.warn('Poster pointer update uncertain', video.id, version)
+    throw error
+  }
+  if (updated.length !== 1) {
+    // Zero updated rows proves this key wasn't published by the conditional update.
+    if (updated.length === 0) {
+      try { await bucket.delete(key) } catch { console.warn('Could not remove unpublished poster', video.id, version) }
+    }
+    throw new ApiError('The thumbnail changed. Reopen the video and try again.', 409, 'poster_conflict')
+  }
+  // Only remove a prior generated custom poster, once the new pointer commits.
+  const previous = video.poster_key.slice(prefix.length)
+  if (video.poster_key.startsWith(prefix) && /^[0-9a-f-]{36}\.jpg$/i.test(previous) && uuid(previous.slice(0, -4))) {
+    try { await bucket.delete(video.poster_key) } catch { console.warn('Could not remove previous custom poster', video.id) }
+  }
+  return jsonResponse(request, env, 200, { version })
 }
 
 function extensionForImage(type: string): string {
@@ -1258,8 +1343,8 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
   const posterMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/poster$/i)
   if (posterMatch) {
-    requiredMethods(request, 'GET')
-    return getPoster(request, env, posterMatch[1])
+    requiredMethods(request, 'GET', 'PUT')
+    return request.method === 'PUT' ? updatePoster(request, env, posterMatch[1]) : getPoster(request, env, posterMatch[1])
   }
 
   const mediaMatch = path.match(/^\/v1\/media\/([0-9a-f-]+)\/(full|preview)\/(.+)$/i)
