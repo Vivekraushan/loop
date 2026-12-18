@@ -44,8 +44,8 @@ $$;
 revoke all on function public.chat_pair_lock(uuid,uuid) from public,anon,authenticated;
 create function public.chat_block_lock() returns trigger language plpgsql set search_path='' as $$
 begin
- if tg_op='DELETE' then perform public.chat_pair_lock(old.blocker_id,old.blocked_id); return old; end if;
- perform public.chat_pair_lock(new.blocker_id,new.blocked_id); return new;
+ if tg_op='DELETE' then perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(least(old.blocker_id,old.blocked_id)::text || greatest(old.blocker_id,old.blocked_id)::text,0)); return old; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(least(new.blocker_id,new.blocked_id)::text || greatest(new.blocker_id,new.blocked_id)::text,0)); return new;
 end $$;
 create trigger chat_block_serial before insert or delete on public.chat_blocks for each row execute function public.chat_block_lock();
 create function public.chat_start(p_recipient uuid) returns uuid
