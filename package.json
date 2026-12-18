@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test:security": "node --test workers/api/tests/security.test.mjs",
+    "test:security": "node --test workers/api/tests/security.test.mjs workers/api/tests/poster.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
