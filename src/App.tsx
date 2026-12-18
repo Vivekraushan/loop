@@ -312,6 +312,100 @@ function Avatar({ src, name, size = 'medium' }: { src: string; name: string; siz
   )
 }
 
+let activeFeedPreview: HTMLVideoElement | null = null
+
+function FeedPreview({video, enabled}: {video: Video; enabled: boolean}) {
+  const ref = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el || !enabled || video.isDemo || !('IntersectionObserver' in window)) return
+    const connection = (navigator as Navigator & {connection?: {saveData?: boolean}}).connection
+    if (connection?.saveData || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    let generation = 0
+    let hls: import('hls.js').default | null = null
+    let controller: AbortController | null = null
+    let visible = false
+    let playing = false
+    let finished = false
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    let startupTimeout: ReturnType<typeof setTimeout> | undefined
+    const stop = () => {
+      generation++
+      if (activeFeedPreview === el) {
+        activeFeedPreview = null
+        queueMicrotask(() => document.dispatchEvent(new Event('loop-preview-available')))
+      }
+      clearTimeout(startupTimeout)
+      startupTimeout = undefined
+      clearTimeout(timeout)
+      timeout = undefined
+      playing = false
+      controller?.abort()
+      hls?.destroy()
+      hls = null
+      el.pause()
+      el.removeAttribute('src')
+      el.load()
+      el.style.opacity = '0'
+    }
+    const start = async () => {
+      if (playing || finished || !visible || document.hidden || activeFeedPreview) return
+      activeFeedPreview = el
+      playing = true
+      const attempt = ++generation
+      controller = new AbortController()
+      startupTimeout = setTimeout(() => {if (attempt === generation) finish()}, 15000)
+      try {
+        const body = responseRecord(await apiFetch(video.videoUrl + (video.videoUrl.includes('?') ? '&' : '?') + 'preview=1', {signal: controller.signal}, false))
+        if (attempt !== generation) return
+        if (body.preview !== true || typeof body.manifestUrl !== 'string') throw new Error('Preview unavailable')
+        const base = apiBaseUrl()
+        if (!base) throw new Error('Preview service unavailable')
+        const url = new URL(body.manifestUrl, base)
+        if (url.origin !== new URL(base).origin) throw new Error('Invalid preview origin')
+        if (el.canPlayType('application/vnd.apple.mpegurl')) {
+          el.src = url.href
+          await el.play()
+        } else {
+          const {default: Hls} = await import('hls.js')
+          if (attempt !== generation) return
+          if (!Hls.isSupported()) throw new Error('Preview unsupported')
+          hls = new Hls({maxBufferLength: 8, maxMaxBufferLength: 15})
+          hls.on(Hls.Events.ERROR, (_event, data) => {if (data.fatal && attempt === generation) finish()})
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {if (attempt === generation) void el.play().catch(() => {if (attempt === generation) finish()})})
+          hls.loadSource(url.href)
+          hls.attachMedia(el)
+        }
+      } catch {if (attempt === generation) finish()}
+    }
+    const observer = new IntersectionObserver(entries => {
+      visible = entries[0]?.intersectionRatio >= 0.7
+      if (visible) void start()
+      else {finished = false; stop()}
+    }, {threshold: [0, 0.7]})
+    const visibility = () => {if (document.hidden) stop(); else void start()}
+    const available = () => {void start()}
+    const onPlaying = () => {
+      if (activeFeedPreview !== el) {stop(); return}
+      clearTimeout(startupTimeout)
+      startupTimeout = undefined
+      if (timeout === undefined) timeout = setTimeout(finish, 15000)
+      el.style.opacity = '1'
+    }
+    const finish = () => {finished = true; stop()}
+    const onTimeUpdate = () => {if (el.currentTime >= 15) finish()}
+    observer.observe(el)
+    document.addEventListener('visibilitychange', visibility)
+    document.addEventListener('loop-preview-available', available)
+    el.addEventListener('playing', onPlaying)
+    el.addEventListener('loop-preview-stop', stop)
+    el.addEventListener('ended', finish)
+    el.addEventListener('timeupdate', onTimeUpdate)
+    return () => {observer.disconnect(); document.removeEventListener('visibilitychange', visibility); document.removeEventListener('loop-preview-available', available); el.removeEventListener('playing', onPlaying); el.removeEventListener('loop-preview-stop', stop); el.removeEventListener('ended', finish); el.removeEventListener('timeupdate', onTimeUpdate); stop()}
+  }, [video.id, video.videoUrl, video.isDemo, enabled])
+  return <video ref={ref} data-feed-preview="" muted playsInline preload="none" aria-hidden="true" style={{position:'absolute', inset:0, width:'100%', height:'100%', objectFit:'cover', opacity:0, pointerEvents:'none'}} />
+}
+
 function VideoPlayer({
   video,
   onClose,
@@ -2205,6 +2299,7 @@ function App() {
                   <article className="video-card" key={video.id}>
                     <button className="video-cover" type="button" onClick={() => setActiveVideo(video)} aria-label={`Play ${video.title}`}>
                       {video.thumbnail && <img src={video.thumbnail} alt="" loading={index > 0 ? 'lazy' : 'eager'} />}
+                      <FeedPreview video={video} enabled={!activeVideo} />
                       <span className="cover-gradient" />
                       <span className="video-format">{video.format === 'short' ? 'SHORT' : 'FULL VIDEO'} <span>·</span> {video.duration}</span>
                       {video.visibility === 'exclusive' && <span className="exclusive-badge"><LockKeyhole size={11} /> EXCLUSIVE</span>}
