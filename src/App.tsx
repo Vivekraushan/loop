@@ -23,6 +23,7 @@ import {
   Plus,
   Search,
   Settings,
+  Share2,
   Sparkles,
   Trash2,
   Upload,
@@ -38,6 +39,7 @@ import {
   loadComments,
   loadFollowedCreatorIds,
   loadPublicFeed,
+  loadPublicVideoById,
   loadPublicStories,
   loadPublicCreator,
   loadWatchHistoryIds,
@@ -54,6 +56,7 @@ import {
   type VideoComment,
 } from './lib/social'
 import { apiFetch, loadRazorpayCheckout } from './lib/api'
+import Chat from './Chat'
 import './App.css'
 
 type Video = {
@@ -621,6 +624,8 @@ function App() {
   const [storyStatus, setStoryStatus] = useState<'loading' | 'ready' | 'error' | 'demo'>(supabase ? 'loading' : 'demo')
   const [storyImageError, setStoryImageError] = useState(false)
   const [activeVideo, setActiveVideo] = useState<Video | null>(null)
+  const [shareTarget, setShareTarget] = useState<Video | null>(null)
+  const [chat, setChat] = useState<{ recipient?: string; sharedUrl?: string } | null>(null)
   const [activeCommentsVideo, setActiveCommentsVideo] = useState<Video | null>(null)
   const [feedVideos, setFeedVideos] = useState<Video[]>(supabase ? [] : videos.map((video) => ({ ...video, isDemo: true })))
   const [feedStatus, setFeedStatus] = useState<'loading' | 'ready' | 'error' | 'demo'>(supabase ? 'loading' : 'demo')
@@ -1368,6 +1373,42 @@ function App() {
     }
   }
 
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get('v')
+    const client = supabase
+    if (!id || !client || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return
+    let active = true
+    void loadPublicVideoById(client, id).then(video => {
+      if (!active) return
+      if (video) setActiveVideo(toFeedVideo(video))
+      else setToast('That video is not available.')
+    }).catch(() => { if (active) setToast('Could not open the shared video.') })
+    return () => { active = false }
+  }, [session?.user.id])
+
+  function shareUrl(video: Video) {
+    return new URL('/?v=' + encodeURIComponent(video.id), window.location.origin).href
+  }
+
+  async function copyShare(video: Video) {
+    try {
+      await navigator.clipboard.writeText(shareUrl(video))
+      setToast('Link copied.')
+      setShareTarget(null)
+    } catch {
+      setToast('Select and copy the link below.')
+    }
+  }
+
+  async function nativeShare(video: Video) {
+    try {
+      await navigator.share({ title: video.title, url: shareUrl(video) })
+      setShareTarget(null)
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) await copyShare(video)
+    }
+  }
+
   function handleNavigation(label: string, gated = false) {
     if (gated) {
       if (!requireSignIn()) return
@@ -1935,6 +1976,7 @@ function App() {
         <div className="topbar-actions">
           {signedIn ? (
             <>
+              <button className="icon-button" type="button" aria-label="Messages" onClick={() => setChat({})}><MessageCircle size={19} /></button>
               <button className="icon-button notification-button" type="button" aria-label="Notifications" onClick={() => handleProtectedAction('Notifications')}>
                 <Bell size={19} />
                 <span className="notification-dot" />
@@ -2248,6 +2290,7 @@ function App() {
                                   : `Sign in to unlock · ${formatPrice(video.priceMinor)}`}
                           </button>
                         )}
+                        {!video.isDemo && <button type="button" onClick={() => setShareTarget(video)} aria-label="Share video"><Share2 size={17} /></button>}
                         <span className="action-spacer" />
                         <button type="button" className="watch-button" onClick={() => setActiveVideo(video)}>Watch <ArrowRight size={14} /></button>
                       </div>
@@ -2332,7 +2375,7 @@ function App() {
         <button type="button" onClick={() => handleNavigation('For you')} className={activeNav === 'For you' ? 'mobile-nav-active' : ''}><House size={20} /><span>Home</span></button>
         <button type="button" onClick={() => handleNavigation('Explore')} className={activeNav === 'Explore' ? 'mobile-nav-active' : ''}><Compass size={20} /><span>Explore</span></button>
         <button type="button" className="mobile-create" onClick={handleUpload} aria-label="Create"><Plus size={22} /></button>
-        <button type="button" onClick={() => handleProtectedAction('Notifications')}><Bell size={20} /><span>Activity</span></button>
+        <button type="button" onClick={() => { if (requireSignIn()) setChat({}) }}><MessageCircle size={20} /><span>Messages</span></button>
         <button type="button" onClick={openProfileEditor}><span className="mobile-profile-placeholder">?</span><span>Profile</span></button>
       </nav>
 
@@ -2623,6 +2666,7 @@ function App() {
                 <h2 id="creator-profile-title">{publicCreator.displayName || publicCreator.username}</h2>
                 <p className="creator-profile-username">@{publicCreator.username}</p>
                 {publicCreator.bio && <p className="creator-profile-bio">{publicCreator.bio}</p>}
+                {publicCreator.id !== session?.user.id && <button className="button" type="button" onClick={() => { if (requireSignIn()) { setChat({ recipient: publicCreator.id }); setPublicCreatorStatus('idle') } }}>Message</button>}
                 {publicCreator.id !== session?.user.id && (
                   <button
                     type="button"
@@ -2787,6 +2831,27 @@ function App() {
           )}
         </div>
       )}
+
+      {shareTarget && (
+        <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) setShareTarget(null) }}>
+          <section className="auth-modal" role="dialog" aria-modal="true" aria-labelledby="share-title">
+            <button className="modal-close" type="button" onClick={() => setShareTarget(null)} aria-label="Close share"><X size={19} /></button>
+            <h2 id="share-title">Share this video</h2>
+            <p className="auth-description">{shareTarget.title}</p>
+            <div className="share-options">
+              <input aria-label="Video link" readOnly value={shareUrl(shareTarget)} onFocus={event => event.target.select()} />
+              {typeof navigator.share === 'function' && <button className="button button-dark auth-submit" type="button" onClick={() => void nativeShare(shareTarget)}>Share…</button>}
+              <a className="button auth-submit" href={'https://wa.me/?text=' + encodeURIComponent(shareUrl(shareTarget))} target="_blank" rel="noopener noreferrer">WhatsApp</a>
+              <a className="button auth-submit" href={'https://t.me/share/url?url=' + encodeURIComponent(shareUrl(shareTarget))} target="_blank" rel="noopener noreferrer">Telegram</a>
+              <button className="button auth-submit" type="button" onClick={() => void copyShare(shareTarget)}>Copy link</button>
+              <button className="button auth-submit" type="button" onClick={() => { if (requireSignIn()) { setChat({ sharedUrl: shareUrl(shareTarget) }); setShareTarget(null) } }}>Send in Loop</button>
+            </div>
+            <p className="auth-note">Exclusive videos retain their access restrictions.</p>
+          </section>
+        </div>
+      )}
+
+      {chat && session?.user.id && <Chat userId={session.user.id} recipient={chat.recipient} sharedUrl={chat.sharedUrl} onClose={() => setChat(null)} />}
 
       {activeVideo && (
         <VideoPlayer
