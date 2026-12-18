@@ -1976,6 +1976,7 @@ function App() {
         <div className="topbar-actions">
           {signedIn ? (
             <>
+              <button className="icon-button" type="button" aria-label="Messages" onClick={() => setChat({})}><MessageCircle size={19} /></button>
               <button className="icon-button notification-button" type="button" aria-label="Notifications" onClick={() => handleProtectedAction('Notifications')}>
                 <Bell size={19} />
                 <span className="notification-dot" />
