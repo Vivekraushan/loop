@@ -2800,3 +2800,224 @@ button.creator-profile-link,
 .chat-own a { color: inherit; text-decoration: underline; }
 .chat-modal textarea { width: 100%; box-sizing: border-box; min-height: 64px; resize: vertical; font: inherit; padding: 10px; border: 1px solid #aaa; border-radius: 10px; }
 .chat-modal form { display: grid; gap: 8px; }
+
+
+/* Explore uses Loop's existing colors and navigation, with a compact discovery grid. */
+.workspace-explore {
+  grid-template-columns: 220px minmax(0, 940px);
+  max-width: 1260px;
+}
+
+.explore-column {
+  max-width: none;
+  min-width: 0;
+  padding-top: 28px;
+}
+
+.explore-header {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.explore-header h1 {
+  color: var(--ink);
+  font-size: clamp(24px, 3vw, 34px);
+  font-weight: 750;
+  letter-spacing: -1.2px;
+  margin: 0;
+}
+
+.explore-search {
+  align-items: center;
+  background: #f1f1ed;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  color: #696b63;
+  display: flex;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+.explore-search:focus-within {
+  background: white;
+  border-color: #c6c8bd;
+}
+
+.explore-search input {
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  flex: 1;
+  font: 500 14px var(--sans);
+  min-width: 0;
+  outline: 0;
+  padding: 10px 0;
+}
+
+.explore-grid {
+  display: grid;
+  gap: 5px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.explore-tile {
+  aspect-ratio: 4 / 5;
+  background: #deded8;
+  border: 0;
+  border-radius: 7px;
+  color: white;
+  cursor: pointer;
+  isolation: isolate;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
+  position: relative;
+  text-align: left;
+  width: 100%;
+}
+
+.explore-tile:focus-visible {
+  outline: 3px solid var(--coral);
+  outline-offset: 2px;
+  z-index: 1;
+}
+
+.explore-tile > img {
+  display: block;
+  height: 100%;
+  inset: 0;
+  object-fit: cover;
+  position: absolute;
+  width: 100%;
+}
+
+.explore-tile-shade {
+  background: linear-gradient(160deg, rgba(19, 22, 19, .44) 0%, transparent 32%),
+    linear-gradient(0deg, rgba(19, 22, 19, .82), transparent 48%);
+  inset: 0;
+  pointer-events: none;
+  position: absolute;
+}
+
+.explore-tile-type {
+  align-items: center;
+  background: rgba(22, 23, 20, .65);
+  border-radius: 6px;
+  display: flex;
+  height: 26px;
+  justify-content: center;
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  width: 26px;
+}
+
+.explore-tile-title {
+  bottom: 29px;
+  display: block;
+  font-size: 12px;
+  font-weight: 650;
+  left: 9px;
+  overflow: hidden;
+  position: absolute;
+  right: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.explore-tile-meta {
+  align-items: center;
+  bottom: 9px;
+  display: flex;
+  font-size: 11px;
+  font-weight: 600;
+  gap: 4px;
+  left: 9px;
+  position: absolute;
+  right: 9px;
+}
+
+.explore-duration {
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+
+.chat-loading {
+  background: white;
+  border-radius: 12px;
+  min-width: min(300px, 90vw);
+  padding: 28px;
+}
+
+@media (max-width: 1240px) {
+  .workspace-explore {
+    grid-template-columns: 195px minmax(0, 1fr);
+    max-width: 1120px;
+  }
+
+  .explore-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1080px) {
+  .workspace-explore {
+    grid-template-columns: 190px minmax(0, 1fr);
+    max-width: 1000px;
+  }
+
+  .explore-column {
+    max-width: none;
+  }
+}
+
+@media (max-width: 700px) {
+  .workspace-explore {
+    padding: 0 4px 20px;
+  }
+
+  .explore-column {
+    padding-top: 15px;
+  }
+
+  .explore-header {
+    gap: 10px;
+    margin: 0 11px 12px;
+  }
+
+  .workspace-explore .filter-row {
+    margin: 0 11px 12px;
+  }
+
+  .explore-grid {
+    gap: 3px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .explore-tile {
+    border-radius: 4px;
+  }
+
+  .explore-tile-type {
+    height: 23px;
+    right: 5px;
+    top: 5px;
+    width: 23px;
+  }
+
+  .explore-tile-title {
+    bottom: 25px;
+    font-size: 10px;
+    left: 6px;
+    right: 6px;
+  }
+
+  .explore-tile-meta {
+    bottom: 7px;
+    font-size: 10px;
+    left: 6px;
+    right: 6px;
+  }
+}
