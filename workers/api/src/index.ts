@@ -1133,7 +1133,14 @@ async function dispatchVideoJob(message: QueueMessage, env: Env): Promise<void> 
   // A busy processor is not a failed dispatch. Let the queue back off
   // without consuming the persisted attempt budget.
   const health = await processorHealth(processorUrl)
-  if (health === 'busy') throw new ApiError('Processor is busy.', 503, 'processor_busy')
+  if (health === 'busy') {
+    // Tell the recovery sweep that a live queue delivery is still tracking
+    // this job. This is not a processing start and does not spend an attempt.
+    await dbRequest(env, `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.queued&attempts=eq.${job.attempts}`, {
+      method: 'PATCH', body: JSON.stringify({ queue_heartbeat_at: new Date().toISOString() }),
+    })
+    throw new ApiError('Processor is busy.', 503, 'processor_busy')
+  }
   const attempt = job.attempts + 1
   // CAS on the previous attempt makes a duplicated queue delivery harmless.
   const claimed = asRows(await dbRequest(env,
@@ -1251,14 +1258,21 @@ async function recoverQueuedJobs(env: Env): Promise<void> {
   if (!env.VIDEO_JOBS) return
   const cutoff = encodeURIComponent(new Date(Date.now() - 15 * 60 * 1000).toISOString())
   const rows = asRows(await dbRequest(env,
-    `video_processing_jobs?select=id,video_id,upload_id,attempts&status=eq.queued&created_at=lt.${cutoff}&or=(started_at.is.null,started_at.lt.${cutoff})&order=created_at.asc&limit=10`))
+    `video_processing_jobs?select=id,video_id,upload_id,attempts&status=eq.queued&created_at=lt.${cutoff}&and=(or(started_at.is.null,started_at.lt.${cutoff}),or(queue_heartbeat_at.is.null,queue_heartbeat_at.lt.${cutoff}))&order=created_at.asc&limit=10`))
   for (const job of rows) {
     if (typeof job.id !== 'string' || typeof job.video_id !== 'string' || typeof job.upload_id !== 'string' ||
         typeof job.attempts !== 'number' || ![job.id, job.video_id, job.upload_id].every(uuid)) continue
     if (job.attempts >= maxDispatchAttempts) {
       await finishJob(env, job, job.attempts, 'failed', undefined, 'delivery_exhausted')
     } else {
-      await env.VIDEO_JOBS.send({ jobId: job.id, videoId: job.video_id, uploadId: job.upload_id })
+      // Reserve the recovery enqueue for this sweep. If Queue.send fails,
+      // the heartbeat expires and the next sweep can try again.
+      const reserved = asRows(await dbRequest(env,
+        `video_processing_jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.queued&attempts=eq.${job.attempts}&or=(queue_heartbeat_at.is.null,queue_heartbeat_at.lt.${cutoff})`, {
+          method: 'PATCH', headers: { Prefer: 'return=representation' },
+          body: JSON.stringify({ queue_heartbeat_at: new Date().toISOString() }),
+        }))
+      if (reserved.length === 1) await env.VIDEO_JOBS.send({ jobId: job.id, videoId: job.video_id, uploadId: job.upload_id })
     }
   }
   // An accepted job can be interrupted by a Render restart or a lost callback.
@@ -1646,8 +1660,34 @@ async function handleQueue(batch: QueueBatch, env: Env): Promise<void> {
       await dispatchVideoJob(message, env)
       message.ack()
     } catch (error: unknown) {
-      console.error('Video queue delivery failed', error instanceof Error ? error.name : 'unknown')
-      message.retry({ delaySeconds: retryDelay(message.attempts ?? 1) })
+      const attempts = message.attempts ?? 1
+      const code = error instanceof ApiError ? error.code : 'unexpected_error'
+      const status = error instanceof ApiError ? error.status : undefined
+      const body = message.body
+      const jobId = body && typeof body === 'object' && 'jobId' in body && typeof body.jobId === 'string' && uuid(body.jobId) ? body.jobId : undefined
+      if (code === 'processor_busy') {
+        // Capacity is not a delivery failure. Poll at a bounded cadence so an
+        // idle processor is not left waiting for an exponential retry.
+        const delaySeconds = 60
+        console.info('Video queue deferred', { jobId, code, attempts, delaySeconds })
+        // Renew a busy message before Cloudflare's configured retry limit.
+        // Only acknowledge after the replacement is durably enqueued; the DB
+        // claim and attempt guard still make duplicate delivery harmless.
+        if (attempts >= 10 && env.VIDEO_JOBS) {
+          try {
+            await env.VIDEO_JOBS.send(body, { delaySeconds })
+            message.ack()
+            continue
+          } catch {
+            console.warn('Video queue renewal failed', { jobId, code: 'queue_send_failed' })
+          }
+        }
+        message.retry({ delaySeconds })
+        continue
+      }
+      const delaySeconds = retryDelay(attempts)
+      console.error('Video queue delivery failed', { jobId, code, status, attempts, delaySeconds })
+      message.retry({ delaySeconds })
     }
   }
 }
