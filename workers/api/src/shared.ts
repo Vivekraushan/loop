@@ -31,7 +31,8 @@ export interface R2Bucket {
     value: ReadableStream<Uint8Array> | ArrayBuffer,
     options?: { httpMetadata?: { contentType?: string; cacheControl?: string } },
   ): Promise<unknown>
-  delete(key: string): Promise<void>
+  delete(key: string | string[]): Promise<void>
+  list(options: { prefix: string; limit: number }): Promise<{ objects: { key: string }[]; truncated: boolean }>
   createMultipartUpload(
     key: string,
     options?: { httpMetadata?: { contentType?: string } },

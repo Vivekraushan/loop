@@ -19,6 +19,8 @@ import {
   Menu,
   MessageCircle,
   MoreHorizontal,
+  Pin,
+  PinOff,
   Play,
   Plus,
   Search,
@@ -32,9 +34,12 @@ import {
 import { supabase, supabaseConfigError } from './lib/supabase'
 import {
   addComment,
+  deleteComment,
   compactCount,
   formatDuration,
   loadCreatorDashboard,
+  loadMyVideos,
+  type CreatorVideoItem,
   loadCreatorPayoutHistory,
   loadComments,
   loadFollowedCreatorIds,
@@ -42,6 +47,10 @@ import {
   loadPublicVideoById,
   loadPublicStories,
   loadPublicCreator,
+  loadCreatorBadges,
+  loadPublicCreatorVideos,
+  setPinnedVideo,
+  type CreatorBadge,
   loadWatchHistoryIds,
   recordStoryView,
   saveWatchHistory,
@@ -446,8 +455,17 @@ function FeedPreview({ video, enabled, maxSeconds = 15 }: { video: Video; enable
   return <video ref={ref} data-feed-preview="" muted playsInline preload="none" aria-hidden="true" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0, pointerEvents: 'none' }} />
 }
 
+function CreatorBadgeMark() {
+  return <Check size={15} className="verified-check" role="img" aria-label="Loop badge" />
+}
+
+function badgeActive(until: string | null | undefined, now: number): boolean {
+  return typeof until === 'string' && Date.parse(until) > now
+}
+
 function VideoPlayer({
   video,
+  creatorBadged,
   onClose,
   onPurchase,
   purchasePending,
@@ -459,6 +477,7 @@ function VideoPlayer({
   onWatchPosition,
 }: {
   video: Video
+  creatorBadged: boolean
   onClose: () => void
   onPurchase: (video: Video) => void
   purchasePending: boolean
@@ -842,7 +861,7 @@ function VideoPlayer({
           <div className="creator-line">
             <Avatar src={video.avatar} name={video.creator} />
             <div>
-              <strong>{video.creator}</strong>
+              <strong>{video.creator}{creatorBadged && <CreatorBadgeMark />}</strong>
               <span>{video.handle}</span>
             </div>
           </div>
@@ -909,6 +928,7 @@ function App() {
   const [commentDraft, setCommentDraft] = useState('')
   const [replyingTo, setReplyingTo] = useState<VideoComment | null>(null)
   const [isPostingComment, setIsPostingComment] = useState(false)
+  const [deletingCommentId, setDeletingCommentId] = useState('')
   const [reportingVideo, setReportingVideo] = useState<Video | null>(null)
   const [reportCategory, setReportCategory] = useState<ReportCategory>('other')
   const [reportDetails, setReportDetails] = useState('')
@@ -942,6 +962,13 @@ function App() {
   const [profileForm, setProfileForm] = useState({ username: '', display_name: '', avatar_url: '', bio: '' })
   const [profileFormError, setProfileFormError] = useState('')
   const [creatorDashboardOpen, setCreatorDashboardOpen] = useState(false)
+  const [myVideosOpen, setMyVideosOpen] = useState(false)
+  const [myVideos, setMyVideos] = useState<CreatorVideoItem[]>([])
+  const [myVideosLoading, setMyVideosLoading] = useState(false)
+  const [myVideosError, setMyVideosError] = useState('')
+  const [myVideosHasMore, setMyVideosHasMore] = useState(false)
+  const [removingVideoId, setRemovingVideoId] = useState('')
+  const myVideosRequestRef = useRef(0)
   const [creatorDashboardStatus, setCreatorDashboardStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [creatorDashboardError, setCreatorDashboardError] = useState('')
   const [creatorDashboardStats, setCreatorDashboardStats] = useState<CreatorDashboardStats | null>(null)
@@ -950,6 +977,37 @@ function App() {
   const [publicCreator, setPublicCreator] = useState<PublicCreator | null>(null)
   const [publicCreatorStatus, setPublicCreatorStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [publicCreatorError, setPublicCreatorError] = useState('')
+  const [creatorBadges, setCreatorBadges] = useState(new Map<string, CreatorBadge>())
+  const [badgeNow, setBadgeNow] = useState(Date.now)
+  const [profileVideos, setProfileVideos] = useState<Video[]>([])
+  const [profilePinned, setProfilePinned] = useState<Video | null>(null)
+  const [profileHasMore, setProfileHasMore] = useState(false)
+  const [profileVideosLoading, setProfileVideosLoading] = useState(false)
+  const [pinPending, setPinPending] = useState(false)
+  const profileRequestRef = useRef(0)
+  const badgeIds = useMemo(() => [...new Set([
+    ...feedVideos.map(video => video.creatorId),
+    activeVideo?.creatorId, publicCreator?.id,
+  ].filter((id): id is string => Boolean(id)))].sort().join(','), [feedVideos, activeVideo?.creatorId, publicCreator?.id])
+  useEffect(() => {
+    const client = supabase
+    if (!client || !badgeIds) return
+    let disposed = false
+    const refresh = async () => {
+      try {
+        const badges = await loadCreatorBadges(client, badgeIds.split(','))
+        if (!disposed) setCreatorBadges(badges)
+      } catch {
+        // Badges are optional; do not keep potentially revoked badges if the lookup fails.
+        if (!disposed) setCreatorBadges(new Map())
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => { setBadgeNow(Date.now()); void refresh() }, 30_000)
+    return () => { disposed = true; window.clearInterval(timer) }
+  }, [badgeIds])
+  const isCreatorBadged = (video: Video) => video.isDemo ? video.verified === true : badgeActive(creatorBadges.get(video.creatorId ?? '')?.verifiedUntil, badgeNow)
+
   const sessionUserIdRef = useRef<string | null>(null)
   const serverSearchRef = useRef(serverSearch)
   const uploadAbortControllerRef = useRef<AbortController | null>(null)
@@ -961,7 +1019,7 @@ function App() {
 
   const signedIn = Boolean(session?.user)
   const isExplore = activeNav === 'Explore'
-  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || reportingVideo || profileEditorOpen || creatorDashboardOpen || menuOpen || publicCreatorStatus !== 'idle')
+  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || reportingVideo || profileEditorOpen || creatorDashboardOpen || myVideosOpen || menuOpen || publicCreatorStatus !== 'idle')
 
   useEffect(() => {
     if (!activeStory) return
@@ -997,6 +1055,12 @@ function App() {
         setFeedError('')
         setStoryStatus(supabase ? 'loading' : 'demo')
         setCreatorDashboardOpen(false)
+        myVideosRequestRef.current += 1
+        setMyVideosOpen(false)
+        setMyVideos([])
+        setMyVideosLoading(false)
+        setMyVideosError('')
+        setMyVideosHasMore(false)
       }
       if (nextSession) setAuthOpen(false)
     }
@@ -1400,18 +1464,78 @@ function App() {
     }
   }
 
+  function closePublicCreator() {
+    profileRequestRef.current += 1
+    setPublicCreatorStatus('idle')
+    setProfileVideosLoading(false)
+  }
+
   async function openPublicCreator(creatorId: string | undefined) {
-    if (!creatorId || !supabase) return
+    const client = supabase
+    if (!creatorId || !client) return
+    const request = ++profileRequestRef.current
+    setMenuOpen(false)
     setPublicCreator(null)
+    setProfileVideos([])
+    setProfilePinned(null)
+    setProfileHasMore(false)
+    setProfileVideosLoading(false)
     setPublicCreatorError('')
     setPublicCreatorStatus('loading')
     try {
-      setPublicCreator(await loadPublicCreator(supabase, creatorId))
+      const [creator, page] = await Promise.all([
+        loadPublicCreator(client, creatorId),
+        loadPublicCreatorVideos(client, creatorId),
+      ])
+      if (profileRequestRef.current !== request) return
+      const pinned = creator.pinnedVideoId
+        ? page.find(video => video.id === creator.pinnedVideoId) ?? await loadPublicVideoById(client, creator.pinnedVideoId).catch(() => null)
+        : null
+      if (profileRequestRef.current !== request) return
+      setPublicCreator(creator)
+      setCreatorBadges(current => new Map(current).set(creatorId, creator))
+      setProfileVideos(page.map(toFeedVideo))
+      setProfileHasMore(page.length === 24)
+      setProfilePinned(pinned?.creatorId === creatorId ? toFeedVideo(pinned) : null)
       setPublicCreatorStatus('ready')
     } catch (error: unknown) {
+      if (profileRequestRef.current !== request) return
       setPublicCreatorError(error instanceof Error ? error.message : 'Could not load creator profile.')
       setPublicCreatorStatus('error')
     }
+  }
+
+  async function loadMoreCreatorVideos() {
+    const client = supabase
+    const last = profileVideos.at(-1)
+    if (!client || !publicCreator || !last?.createdAt || profileVideosLoading) return
+    const request = profileRequestRef.current
+    setProfileVideosLoading(true)
+    try {
+      const page = await loadPublicCreatorVideos(client, publicCreator.id, { createdAt: last.createdAt, id: last.id })
+      if (profileRequestRef.current !== request) return
+      setProfileVideos(current => [...current, ...page.filter(video => !current.some(item => item.id === video.id)).map(toFeedVideo)])
+      setProfileHasMore(page.length === 24)
+    } catch { if (profileRequestRef.current === request) setToast('Could not load more creator videos.') }
+    finally { if (profileRequestRef.current === request) setProfileVideosLoading(false) }
+  }
+
+  async function handleTogglePin(video: Video) {
+    const creator = publicCreator
+    if (!supabase || !creator || creator.id !== session?.user.id || video.creatorId !== creator.id || pinPending) return
+    const request = profileRequestRef.current
+    const nextPinnedId = creator.pinnedVideoId === video.id ? null : video.id
+    setPinPending(true)
+    try {
+      await setPinnedVideo(supabase, nextPinnedId)
+      setCreatorBadges(current => new Map(current).set(creator.id, { verifiedUntil: current.get(creator.id)?.verifiedUntil ?? creator.verifiedUntil, pinnedVideoId: nextPinnedId }))
+      if (profileRequestRef.current === request) {
+        setPublicCreator(current => current?.id === creator.id ? { ...current, pinnedVideoId: nextPinnedId } : current)
+        setProfilePinned(nextPinnedId ? video : null)
+      }
+      setToast(nextPinnedId ? 'Video pinned.' : 'Video unpinned.')
+    } catch { setToast('Could not update pinned video.') }
+    finally { setPinPending(false) }
   }
 
   async function handleWatchPosition(video: Video, positionSeconds: number, completed: boolean) {
@@ -1475,6 +1599,34 @@ function App() {
     commentsRequestRef.current += 1
     setActiveCommentsVideo(null)
     setReplyingTo(null)
+  }
+
+  async function handleDeleteComment(comment: VideoComment) {
+    const client = supabase
+    const video = activeCommentsVideo
+    const userId = session?.user.id
+    if (!client || !video || video.isDemo || !userId || deletingCommentId ||
+        (comment.authorId !== userId && video.creatorId !== userId)) return
+    if (!window.confirm('Delete this comment and its replies?')) return
+    const request = commentsRequestRef.current
+    setDeletingCommentId(comment.id)
+    try {
+      await deleteComment(client, comment.id)
+      // The server may cascade replies beyond the first page; reload actual running totals.
+      const [updated, fresh] = await Promise.all([
+        loadComments(client, video.id),
+        loadPublicVideoById(client, video.id),
+      ])
+      if (fresh) updateFeedVideo(video.id, current => ({ ...current, comments: fresh.comments }))
+      if (commentsRequestRef.current === request) {
+        setComments(updated)
+        setReplyingTo(current => current && updated.some(item => item.id === current.id) ? current : null)
+        setCommentsError('')
+      }
+      setToast('Comment deleted.')
+    } catch (error: unknown) {
+      setToast(error instanceof Error ? error.message : 'Could not update comments. Reopen the comments to refresh.')
+    } finally { setDeletingCommentId('') }
   }
 
   async function handleCommentSubmit(event: FormEvent<HTMLFormElement>) {
@@ -1746,6 +1898,78 @@ function App() {
     })
     setProfileFormError('')
     setProfileEditorOpen(true)
+  }
+
+  function closeMyVideos() {
+    myVideosRequestRef.current += 1
+    setMyVideosOpen(false)
+    setMyVideosLoading(false)
+    setMyVideos([])
+  }
+
+  async function openMyVideos(append = false) {
+    const client = supabase
+    if (!requireSignIn() || !client || !session?.user.id || (append && myVideosLoading)) return
+    const last = append ? myVideos.at(-1) : undefined
+    if (append && !last) return
+    const request = ++myVideosRequestRef.current
+    setMyVideosOpen(true)
+    setMenuOpen(false)
+    setMyVideosLoading(true)
+    setMyVideosError('')
+    if (!append) { setMyVideos([]); setMyVideosHasMore(false) }
+    try {
+      const page = await loadMyVideos(client, last ? { createdAt: last.createdAt, id: last.id } : undefined)
+      if (myVideosRequestRef.current !== request) return
+      setMyVideos(current => append ? [...current, ...page.filter(item => !current.some(old => old.id === item.id))] : page)
+      setMyVideosHasMore(page.length === 24)
+    } catch {
+      if (myVideosRequestRef.current === request) setMyVideosError('Could not load your videos. Try refreshing.')
+    } finally {
+      if (myVideosRequestRef.current === request) setMyVideosLoading(false)
+    }
+  }
+
+  async function removeLibraryVideo(item: CreatorVideoItem) {
+    if (!session?.user.id || item.stage === 'processing' || removingVideoId) return
+    if (!window.confirm(`Permanently remove “${item.title}”? Its associated comments and media will be removed. Purchased or reported videos cannot be removed here.`)) return
+    const request = myVideosRequestRef.current
+    const userId = session.user.id
+    setRemovingVideoId(item.id)
+    try {
+      const result = responseRecord(await apiFetch(`/v1/videos/${encodeURIComponent(item.id)}`, { method: 'DELETE' }))
+      if (result.deleted !== true) throw new Error('Removal was not confirmed.')
+      if (sessionUserIdRef.current !== userId) return
+      if (myVideosRequestRef.current === request) setMyVideos(current => current.filter(video => video.id !== item.id))
+      setFeedVideos(current => current.filter(video => video.id !== item.id))
+      setProfileVideos(current => current.filter(video => video.id !== item.id))
+      setProfilePinned(current => current?.id === item.id ? null : current)
+      setPublicCreator(current => current?.pinnedVideoId === item.id ? { ...current, pinnedVideoId: null } : current)
+      setCreatorBadges(current => {
+        const next = new Map(current)
+        const previous = next.get(userId)
+        if (previous?.pinnedVideoId === item.id) next.set(userId, { ...previous, pinnedVideoId: null })
+        return next
+      })
+      setActiveVideo(current => current?.id === item.id ? null : current)
+      setToast('Video removed. Storage cleanup has been queued.')
+    } catch (error: unknown) {
+      if (sessionUserIdRef.current === userId) setToast(error instanceof Error ? error.message : 'Could not remove this video.')
+    } finally { setRemovingVideoId('') }
+  }
+
+  async function playLibraryVideo(item: CreatorVideoItem) {
+    if (!supabase || item.stage !== 'ready') return
+    const request = myVideosRequestRef.current
+    try {
+      const video = await loadPublicVideoById(supabase, item.id)
+      if (myVideosRequestRef.current !== request) return
+      if (!video || video.creatorId !== session?.user.id) throw new Error('Video unavailable.')
+      closeMyVideos()
+      setActiveVideo(toFeedVideo(video))
+    } catch {
+      if (myVideosRequestRef.current === request) setMyVideosError('This video is currently unavailable.')
+    }
   }
 
   async function openCreatorStudio() {
@@ -2352,6 +2576,8 @@ function App() {
                 </div>
                 {profileError && <p className="profile-state-error" role="alert">{profileError}</p>}
                 <button type="button" onClick={openProfileEditor}><Settings size={16} /> Edit profile</button>
+                <button type="button" onClick={() => void openPublicCreator(session?.user.id)}><Pin size={16} /> My public profile</button>
+                <button type="button" onClick={() => void openMyVideos()}><Play size={16} /> My videos</button>
                 <button type="button" onClick={handleSignOut} disabled={isSigningOut}>
                   <LogOut size={16} /> {isSigningOut ? 'Signing out…' : 'Sign out'}
                 </button>
@@ -2497,6 +2723,7 @@ function App() {
                       <span className="cover-gradient" />
                       <span className="video-format">{video.format === 'short' ? 'SHORT' : 'FULL VIDEO'} <span>·</span> {video.duration}</span>
                       {video.visibility === 'exclusive' && <span className="exclusive-badge"><LockKeyhole size={11} /> EXCLUSIVE</span>}
+                      {creatorBadges.get(video.creatorId ?? '')?.pinnedVideoId === video.id && <span className="cover-pinned"><Pin size={11} /> Pinned</span>}
                       <span className="cover-play"><Play size={17} fill="currentColor" /></span>
                       <span className="cover-title">
                         <span className="cover-tag">{video.tag}</span>
@@ -2520,7 +2747,7 @@ function App() {
                             className="creator-name creator-profile-link"
                             onClick={() => void openPublicCreator(video.creatorId)}
                           >
-                            {video.creator}{video.verified && <Check size={12} className="verified-check" />}
+                            {video.creator}{isCreatorBadged(video) && <CreatorBadgeMark />}
                           </button>
                           <span className="creator-meta">{video.handle} <span>·</span> {video.createdAt ? new Date(video.createdAt).toLocaleDateString() : index === 0 ? '2 hours ago' : 'Yesterday'}</span>
                         </div>
@@ -2788,6 +3015,36 @@ function App() {
         </div>
       )}
 
+      {myVideosOpen && (
+        <div className="overlay" onMouseDown={event => event.target === event.currentTarget && closeMyVideos()}>
+          <section className="auth-modal creator-dashboard-modal" role="dialog" aria-modal="true" aria-labelledby="my-videos-title">
+            <button className="modal-close" type="button" onClick={closeMyVideos} aria-label="Close my videos"><X size={19} /></button>
+            <h2 id="my-videos-title">My videos</h2>
+            <p className="auth-description">Your uploads and their current processing status.</p>
+            <button className="button" type="button" disabled={myVideosLoading} onClick={() => void openMyVideos()}>Refresh status</button>
+            {myVideosError && <p className="auth-message auth-message-error" role="alert">{myVideosError}</p>}
+            {myVideosLoading && <p className="comments-state" role="status">Loading videos…</p>}
+            {!myVideosLoading && !myVideosError && myVideos.length === 0 && <p className="comments-state">You haven’t uploaded any videos yet.</p>}
+            <ul className="my-video-list">
+              {myVideos.map(item => (
+                <li key={item.id}>
+                  <div className="my-video-info">
+                    <strong>{item.title}</strong>
+                    <small>{formatDuration(item.durationSeconds)} · {item.visibility === 'exclusive' ? 'Exclusive' : 'Public'} · {new Date(item.createdAt).toLocaleDateString()}</small>
+                    <span className={`my-video-status my-video-status-${item.stage}`}>{({ uploading: 'Uploading', preparing: 'Preparing', queued: 'Waiting in queue', processing: 'Processing', ready: 'Published', failed: 'Failed' })[item.stage]}</span>
+                  </div>
+                  <div className="my-video-actions">
+                    {item.stage === 'ready' && <button type="button" className="button" onClick={() => void playLibraryVideo(item)} aria-label={`Play ${item.title}`}><Play size={15} /> View</button>}
+                    <button type="button" className="button" disabled={Boolean(removingVideoId) || item.stage === 'processing'} onClick={() => void removeLibraryVideo(item)} aria-label={`Delete ${item.title}`}><Trash2 size={15} />{removingVideoId === item.id ? 'Removing…' : 'Delete'}</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+            {myVideosHasMore && <button type="button" className="button" disabled={myVideosLoading} onClick={() => void openMyVideos(true)}>Load more</button>}
+          </section>
+        </div>
+      )}
+
       {creatorDashboardOpen && (
         <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && setCreatorDashboardOpen(false)}>
           <section className="auth-modal creator-dashboard-modal" role="dialog" aria-modal="true" aria-labelledby="creator-dashboard-title">
@@ -2943,16 +3200,16 @@ function App() {
       )}
 
       {publicCreatorStatus !== 'idle' && (
-        <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && setPublicCreatorStatus('idle')}>
+        <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && closePublicCreator()}>
           <section className="auth-modal creator-profile-modal" role="dialog" aria-modal="true" aria-labelledby="creator-profile-title">
-            <button className="modal-close" type="button" onClick={() => setPublicCreatorStatus('idle')} aria-label="Close creator profile"><X size={19} /></button>
+            <button className="modal-close" type="button" onClick={closePublicCreator} aria-label="Close creator profile"><X size={19} /></button>
             {publicCreatorStatus === 'loading' && <p className="comments-state">Loading creator…</p>}
             {publicCreatorStatus === 'error' && <p className="auth-message auth-message-error" role="alert">{publicCreatorError}</p>}
             {publicCreatorStatus === 'ready' && publicCreator && (
               <>
                 <Avatar src={publicCreator.avatarUrl} name={publicCreator.displayName || publicCreator.username} size="large" />
                 <span className="auth-kicker">CREATOR PROFILE</span>
-                <h2 id="creator-profile-title">{publicCreator.displayName || publicCreator.username}</h2>
+                <h2 id="creator-profile-title">{publicCreator.displayName || publicCreator.username}{badgeActive(creatorBadges.get(publicCreator.id)?.verifiedUntil, badgeNow) && <CreatorBadgeMark />}</h2>
                 <p className="creator-profile-username">@{publicCreator.username}</p>
                 {publicCreator.bio && <p className="creator-profile-bio">{publicCreator.bio}</p>}
                 {publicCreator.id !== session?.user.id && <button className="button" type="button" onClick={() => { if (requireSignIn()) { setChat({ recipient: publicCreator.id }); setPublicCreatorStatus('idle') } }}>Message</button>}
@@ -2961,7 +3218,7 @@ function App() {
                     type="button"
                     className="button button-dark creator-profile-follow"
                     onClick={() => {
-                      const video = feedVideos.find((item) => item.creatorId === publicCreator.id)
+                      const video = profileVideos[0] ?? profilePinned ?? feedVideos.find((item) => item.creatorId === publicCreator.id)
                       if (video) void handleToggleFollow(video)
                     }}
                   >
@@ -2969,13 +3226,21 @@ function App() {
                   </button>
                 )}
                 <div className="creator-profile-videos">
-                  {feedVideos.filter((video) => video.creatorId === publicCreator.id).slice(0, 4).map((video) => (
-                    <button type="button" key={video.id} onClick={() => { setPublicCreatorStatus('idle'); setActiveVideo(video) }}>
-                      {video.thumbnail && <img src={video.thumbnail} alt="" />}
-                      <span>{video.title}</span>
-                    </button>
+                  {[...(profilePinned ? [profilePinned] : []), ...profileVideos.filter(video => video.id !== profilePinned?.id)].map((video) => (
+                    <div className="creator-profile-video" key={video.id}>
+                      <button type="button" onClick={() => { closePublicCreator(); setActiveVideo(video) }}>
+                        {video.thumbnail && <img src={video.thumbnail} alt="" loading="lazy" />}
+                        {publicCreator.pinnedVideoId === video.id && <span className="creator-profile-pinned"><Pin size={12} /> Pinned</span>}
+                        <span>{video.title}</span>
+                      </button>
+                      {publicCreator.id === session?.user.id && <button type="button" className="profile-pin-button" disabled={pinPending} onClick={() => void handleTogglePin(video)}>
+                        {publicCreator.pinnedVideoId === video.id ? <><PinOff size={13} /> Unpin</> : <><Pin size={13} /> Pin</>}
+                      </button>}
+                    </div>
                   ))}
                 </div>
+                {!profileVideos.length && !profilePinned && <p className="comments-state">No published videos yet.</p>}
+                {profileHasMore && <button type="button" className="button" disabled={profileVideosLoading} onClick={() => void loadMoreCreatorVideos()}>{profileVideosLoading ? 'Loading…' : 'Load more videos'}</button>}
               </>
             )}
           </section>
@@ -3020,6 +3285,11 @@ function App() {
                     >
                       Reply
                     </button>
+                    {!activeCommentsVideo.isDemo && session?.user.id && (comment.authorId === session.user.id || activeCommentsVideo.creatorId === session.user.id) && (
+                      <button className="comment-reply-button" type="button" disabled={Boolean(deletingCommentId)} onClick={() => void handleDeleteComment(comment)}>
+                        {deletingCommentId === comment.id ? 'Deleting…' : 'Delete'}
+                      </button>
+                    )}
                   </div>
                 </article>
               ))}
@@ -3146,6 +3416,7 @@ function App() {
         <VideoPlayer
           key={activeVideo.id}
           video={activeVideo}
+          creatorBadged={isCreatorBadged(activeVideo)}
           onClose={() => setActiveVideo(null)}
           onPurchase={(video) => void handlePurchase(video)}
           purchasePending={purchasePendingId === activeVideo.id}

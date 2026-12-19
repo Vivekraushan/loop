@@ -53,6 +53,7 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
       }
       return Response.json([job])
     }
+    if(p.endsWith('/video_removal_cleanup'))return Response.json([])
     if(p.endsWith('/video_uploads'))return Response.json(u.searchParams.has('id')?[upload]:[])
     if(p.endsWith('/videos'))return Response.json([video])
     throw new Error('Unexpected fixture request '+p)
@@ -93,4 +94,52 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
   assert.deepEqual(await consume(10),['ack']);assert.equal(job.status,'failed');assert.equal(job.error_code,'delivery_exhausted');assert.equal(deletes.length,1)
   job.status='queued';job.attempts=6;upload.status='processing';video.status='processing';health='idle'
   await worker.scheduled({},env);assert.deepEqual(queued,[{jobId,videoId,uploadId}]);assert.equal(job.status,'queued');assert.match(recoveryQuery,/queue_heartbeat_at/)
+})
+
+test('creator removal uses authenticated owner, rejects protection, retries bounded storage cleanup',async t=>{
+  const requestBody=[]
+  let outcome='protected', abortCount=0, failDelete=true
+  const row={video_id:videoId,creator_id:owner,multipart_upload_id:'synthetic-multipart',next_attempt_at:'2020-01-01T00:00:00Z',first_pass_at:null,completed_at:null}
+  const unrelated='processed/'+owner+'/00000000-0000-4000-8000-000000000000/keep'
+  const objects=new Set([source,prefix+'/full/master.m3u8',unrelated])
+  const env={SUPABASE_URL:'https://db.test',SUPABASE_ANON_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',PLAYBACK_TOKEN_SECRET:'fixture-signing-key-32-characters-only',
+    RATE_LIMITER:{limit:async()=>({success:true})},
+    MEDIA:{
+      resumeMultipartUpload:()=>({abort:async()=>{abortCount++;if(abortCount>1)throw Error('abort: not found (10024)')}}),
+      list:async({prefix:target,limit})=>({objects:[...objects].filter(key=>key.startsWith(target)).slice(0,limit).map(key=>({key})),truncated:false}),
+      delete:async keys=>{if(failDelete)throw Error('fixture storage outage');for(const key of keys)objects.delete(key)}
+    }
+  }
+  t.mock.method(globalThis,'fetch',async(url,init={})=>{
+    const u=new URL(url),p=u.pathname
+    if(p==='/auth/v1/user')return Response.json({id:owner})
+    if(p.endsWith('/rpc/reserve_video_removal')){requestBody.push(JSON.parse(init.body));return Response.json(outcome)}
+    if(p.endsWith('/video_removal_cleanup')){
+      if(init.method==='PATCH'){Object.assign(row,JSON.parse(init.body));return Response.json([row])}
+      return Response.json(row.completed_at?[]:[row])
+    }
+    throw Error('Unexpected fixture request '+p)
+  })
+  const request=(auth=true)=>worker.fetch(new Request('https://api.test/v1/videos/'+videoId,{method:'DELETE',headers:auth?{Authorization:'Bearer fixture'}:{}}),env)
+  assert.equal((await request(false)).status,401)
+  assert.equal(requestBody.length,0)
+  assert.equal((await request()).status,409)
+  assert.deepEqual(requestBody[0],{p_video_id:videoId,p_creator_id:owner,p_upload_id:null})
+  outcome='active';assert.equal((await request()).status,409)
+  outcome='not_found';assert.equal((await request()).status,404)
+  outcome='accepted';const response=await request();assert.equal(response.status,202);assert.deepEqual(await response.json(),{deleted:true,cleanupPending:true})
+  // No media is removed merely by accepting a reservation.
+  assert.equal(objects.size,3)
+  await worker.scheduled({},env)
+  assert.equal(objects.size,3);assert.equal(row.completed_at,null);assert.equal(row.first_pass_at,null)
+  failDelete=false;row.next_attempt_at='2020-01-01T00:00:00Z'
+  await worker.scheduled({},env)
+  assert.deepEqual([...objects],[unrelated]);assert.equal(row.first_pass_at,null)
+  row.next_attempt_at='2020-01-01T00:00:00Z';await worker.scheduled({},env)
+  assert.ok(row.first_pass_at);assert.equal(row.completed_at,null)
+  // A late write is removed during the delayed verification pass.
+  objects.add(prefix+'/late-segment.ts');row.next_attempt_at='2020-01-01T00:00:00Z'
+  await worker.scheduled({},env);assert.deepEqual([...objects],[unrelated]);assert.equal(row.completed_at,null)
+  row.next_attempt_at='2020-01-01T00:00:00Z';await worker.scheduled({},env)
+  assert.ok(row.completed_at);assert.deepEqual([...objects],[unrelated])
 })

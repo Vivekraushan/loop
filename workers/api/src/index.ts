@@ -1048,22 +1048,82 @@ async function completeVideoUpload(request: Request, env: Env, uploadId: string)
   return jsonResponse(request, env, 202, { videoId: upload.video_id, status: 'processing' })
 }
 
+async function reserveVideoRemoval(env: Env, videoId: string, creatorId: string, uploadId: string | null = null): Promise<void> {
+  const result = await dbRequest(env, 'rpc/reserve_video_removal', {
+    method: 'POST', body: JSON.stringify({ p_video_id: videoId, p_creator_id: creatorId, p_upload_id: uploadId }),
+  })
+  if (result === 'accepted') return
+  if (result === 'not_found') throw new ApiError('Video not found.', 404, 'not_found')
+  if (result === 'active') throw new ApiError('An active or uncertain processing job cannot be deleted. Try again after processing finishes.', 409, 'video_processing')
+  if (result === 'protected') throw new ApiError('This video has a purchase or report record. Contact support to request removal.', 409, 'video_protected')
+  if (result === 'manual_review') throw new ApiError('Contact support to remove this video.', 409, 'removal_review')
+  throw new ApiError('Could not reserve video removal.', 502, 'removal_failed')
+}
+
 async function deleteVideoUpload(request: Request, env: Env, uploadId: string): Promise<Response> {
   const user = await authUser(request, env)
   if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
   await enforceRateLimit(request, env, 'upload-delete', user.id)
   const upload = await loadUpload(env, uploadId, user.id)
-  if (upload.status === 'uploading') {
-    await mediaBucket(env).resumeMultipartUpload(upload.source_key, upload.multipart_upload_id).abort()
-  } else if (upload.status === 'uploaded') {
-    await mediaBucket(env).delete(upload.source_key)
-  } else if (upload.status === 'processing' || upload.status === 'ready') {
-    throw new ApiError('An upload cannot be cancelled after processing has started.', 409, 'upload_started')
+  await reserveVideoRemoval(env, upload.video_id, user.id, uploadId)
+  return jsonResponse(request, env, 200, { deleted: true, cleanupPending: true })
+}
+
+async function deleteCreatorVideo(request: Request, env: Env, videoId: string): Promise<Response> {
+  const user = await authUser(request, env)
+  if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
+  await enforceRateLimit(request, env, 'video-delete', user.id)
+  if (!uuid(videoId)) throw new ApiError('Video not found.', 404, 'not_found')
+  await reserveVideoRemoval(env, videoId, user.id)
+  return jsonResponse(request, env, 202, { deleted: true, cleanupPending: true })
+}
+
+// Drain only the exact creator/video prefixes recorded by the atomic removal.
+// A bounded page per prefix per pass prevents long-running cleanup requests.
+async function drainRemovalPrefix(bucket: ReturnType<typeof mediaBucket>, prefix: string): Promise<boolean> {
+  const page = await bucket.list({ prefix, limit: 500 })
+  if (page.objects.some(object => !object.key.startsWith(prefix))) throw new Error('Unexpected cleanup key')
+  if (page.objects.length) await bucket.delete(page.objects.map(object => object.key))
+  return page.objects.length === 0 && !page.truncated
+}
+
+async function recoverVideoRemovals(env: Env): Promise<void> {
+  const now = new Date().toISOString()
+  const rows = asRows(await dbRequest(env,
+    `video_removal_cleanup?select=video_id,creator_id,multipart_upload_id,next_attempt_at,first_pass_at&completed_at=is.null&next_attempt_at=lte.${encodeURIComponent(now)}&order=next_attempt_at.asc&limit=3`))
+  for (const row of rows) {
+    if (typeof row.video_id !== 'string' || typeof row.creator_id !== 'string' || !uuid(row.video_id) || !uuid(row.creator_id) || typeof row.next_attempt_at !== 'string') continue
+    const path = `video_removal_cleanup?video_id=eq.${encodeURIComponent(row.video_id)}&completed_at=is.null`
+    // Claim the sweep. A crash leaves a due row for the next scheduled run.
+    const claimUntil = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+    const reserved = asRows(await dbRequest(env,
+      `${path}&next_attempt_at=eq.${encodeURIComponent(row.next_attempt_at)}`, {
+        method: 'PATCH', headers: { Prefer: 'return=representation' }, body: JSON.stringify({ next_attempt_at: claimUntil }),
+      }))
+    if (reserved.length !== 1) continue
+    const claimPath = `${path}&next_attempt_at=eq.${encodeURIComponent(claimUntil)}`
+    try {
+      const bucket = mediaBucket(env)
+      const sourcePrefix = `uploads/${row.creator_id}/${row.video_id}/`
+      if (typeof row.multipart_upload_id === 'string' && row.multipart_upload_id) {
+        try { await bucket.resumeMultipartUpload(sourcePrefix + 'source', row.multipart_upload_id).abort() }
+        catch (error) {
+          // Cloudflare documents 10024 as NoSuchUpload: already aborted or no longer exists.
+          if (!(error instanceof Error && error.message.endsWith('(10024)'))) throw error
+        }
+      }
+      const sourceEmpty = await drainRemovalPrefix(bucket, sourcePrefix)
+      const processedEmpty = await drainRemovalPrefix(bucket, `processed/${row.creator_id}/${row.video_id}/`)
+      if (!sourceEmpty || !processedEmpty) continue
+      // Repeat a day later to catch a storage write that began before the DB removal.
+      const patch = typeof row.first_pass_at === 'string'
+        ? { completed_at: new Date().toISOString(), multipart_upload_id: null }
+        : { first_pass_at: new Date().toISOString(), next_attempt_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }
+      await dbRequest(env, claimPath, { method: 'PATCH', body: JSON.stringify(patch) })
+    } catch {
+      console.warn('Video removal cleanup pending', { videoId: row.video_id })
+    }
   }
-  await dbRequest(env, `videos?id=eq.${encodeURIComponent(upload.video_id)}&creator_id=eq.${encodeURIComponent(user.id)}`, {
-    method: 'DELETE',
-  })
-  return jsonResponse(request, env, 200, { deleted: true })
 }
 
 const maxDispatchAttempts = 10
@@ -1583,6 +1643,12 @@ async function routeRequest(request: Request, env: Env, ctx: WorkerContext): Pro
     return getMediaAsset(request, env, mediaMatch[1], mediaMatch[2], mediaMatch[3])
   }
 
+  const videoDeleteMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)$/i)
+  if (videoDeleteMatch) {
+    requiredMethods(request, 'DELETE')
+    return deleteCreatorVideo(request, env, videoDeleteMatch[1])
+  }
+
   if (path === '/v1/uploads') {
     requiredMethods(request, 'POST')
     return createVideoUpload(request, env)
@@ -1695,6 +1761,9 @@ async function handleQueue(batch: QueueBatch, env: Env): Promise<void> {
 export default {
   fetch: handleFetch,
   queue: handleQueue,
-  async scheduled(_controller: unknown, env: Env): Promise<void> { await recoverQueuedJobs(env) },
+  async scheduled(_controller: unknown, env: Env): Promise<void> {
+    const results = await Promise.allSettled([recoverQueuedJobs(env), recoverVideoRemovals(env)])
+    if (results.some(result => result.status === 'rejected')) console.warn('Scheduled recovery incomplete')
+  },
 }
 

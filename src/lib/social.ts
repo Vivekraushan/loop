@@ -75,7 +75,11 @@ export type PublicCreator = {
   displayName: string
   avatarUrl: string
   bio: string
+  verifiedUntil: string | null
+  pinnedVideoId: string | null
 }
+
+export type CreatorBadge = Pick<PublicCreator, 'verifiedUntil' | 'pinnedVideoId'>
 
 function record(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -337,7 +341,7 @@ export async function loadPublicCreator(
 ): Promise<PublicCreator> {
   const { data, error } = await client
     .from('profiles')
-    .select('id, username, display_name, avatar_url, bio')
+    .select('id, username, display_name, avatar_url, bio, verified_until, pinned_video_id')
     .eq('id', creatorId)
     .maybeSingle()
   if (error) throw new Error(`Could not load creator profile: ${error.message}`)
@@ -349,6 +353,8 @@ export async function loadPublicCreator(
     displayName: stringField(row, 'display_name', true),
     avatarUrl: stringField(row, 'avatar_url', true),
     bio: stringField(row, 'bio', true),
+    verifiedUntil: typeof row.verified_until === 'string' ? row.verified_until : null,
+    pinnedVideoId: typeof row.pinned_video_id === 'string' ? row.pinned_video_id : null,
   }
 }
 
@@ -397,4 +403,71 @@ export function formatDuration(seconds: number): string {
   const minutes = Math.floor(seconds / 60)
   const remainingSeconds = seconds % 60
   return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`
+}
+
+export async function loadCreatorBadges(client: SupabaseClient, creatorIds: string[]): Promise<Map<string, CreatorBadge>> {
+  const ids = [...new Set(creatorIds)]
+  const result = new Map<string, CreatorBadge>()
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    const { data, error } = await client.from('profiles')
+      .select('id, verified_until, pinned_video_id').in('id', ids.slice(offset, offset + 50))
+    if (error) throw new Error('Could not load creator badges.')
+    for (const row of data ?? []) result.set(row.id, {
+      verifiedUntil: typeof row.verified_until === 'string' ? row.verified_until : null,
+      pinnedVideoId: typeof row.pinned_video_id === 'string' ? row.pinned_video_id : null,
+    })
+  }
+  return result
+}
+
+export async function loadPublicCreatorVideos(
+  client: SupabaseClient, creatorId: string, before?: { createdAt: string; id: string },
+): Promise<PublicVideo[]> {
+  const { data, error } = await client.rpc('get_public_creator_videos', {
+    p_creator_id: creatorId, p_limit: 24,
+    p_before_created_at: before?.createdAt ?? null, p_before_id: before?.id ?? null,
+  })
+  if (error || !Array.isArray(data)) throw new Error('Could not load creator videos.')
+  return data.map(parseVideo)
+}
+
+export async function setPinnedVideo(client: SupabaseClient, videoId: string | null): Promise<void> {
+  const { error } = await client.rpc('set_pinned_video', { p_video_id: videoId })
+  if (error) throw new Error('Could not update pinned video.')
+}
+
+export async function deleteComment(client: SupabaseClient, commentId: string): Promise<void> {
+  const { data, error } = await client.from('comments').delete().eq('id', commentId).select('id')
+  if (error || !Array.isArray(data) || data.length !== 1) throw new Error('You cannot delete this comment.')
+}
+
+export type CreatorVideoStage = 'uploading' | 'preparing' | 'queued' | 'processing' | 'ready' | 'failed'
+export type CreatorVideoItem = {
+  id: string
+  title: string
+  createdAt: string
+  durationSeconds: number
+  visibility: 'public' | 'exclusive'
+  stage: CreatorVideoStage
+}
+
+export async function loadMyVideos(client: SupabaseClient, before?: { createdAt: string; id: string }): Promise<CreatorVideoItem[]> {
+  const { data, error } = await client.rpc('get_my_videos', {
+    p_limit: 24,
+    p_before_created_at: before?.createdAt ?? null,
+    p_before_id: before?.id ?? null,
+  })
+  if (error || !Array.isArray(data)) throw new Error('Could not load your videos.')
+  return data.map(value => {
+    const row = record(value)
+    const stage = stringField(row, 'stage')
+    const visibility = stringField(row, 'visibility')
+    if (stage !== 'uploading' && stage !== 'preparing' && stage !== 'queued' && stage !== 'processing' && stage !== 'ready' && stage !== 'failed') throw new Error('Invalid video status.')
+    if (visibility !== 'public' && visibility !== 'exclusive') throw new Error('Invalid video visibility.')
+    return {
+      id: stringField(row, 'id'), title: stringField(row, 'title'),
+      createdAt: stringField(row, 'created_at'), durationSeconds: numberField(row, 'duration_seconds') ?? 0,
+      visibility, stage,
+    }
+  })
 }
