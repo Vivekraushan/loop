@@ -102,7 +102,7 @@ test('creator removal uses authenticated owner, rejects protection, retries boun
   const row={video_id:videoId,creator_id:owner,multipart_upload_id:'synthetic-multipart',next_attempt_at:'2020-01-01T00:00:00Z',first_pass_at:null,completed_at:null}
   const unrelated='processed/'+owner+'/00000000-0000-4000-8000-000000000000/keep'
   const objects=new Set([source,prefix+'/full/master.m3u8',unrelated])
-  const env={SUPABASE_URL:'https://db.test',SUPABASE_ANON_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',
+  const env={SUPABASE_URL:'https://db.test',SUPABASE_ANON_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',PLAYBACK_TOKEN_SECRET:'fixture-signing-key-32-characters-only',
     RATE_LIMITER:{limit:async()=>({success:true})},
     MEDIA:{
       resumeMultipartUpload:()=>({abort:async()=>{abortCount++;if(abortCount>1)throw Error('abort: not found (10024)')}}),
