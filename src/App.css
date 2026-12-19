@@ -3047,3 +3047,11 @@ button.creator-profile-link,
 .creator-preview-tools .preview-confirm { display: flex; gap: 8px; align-items: center; }
 .creator-preview-tools > .button { justify-self: start; white-space: normal; }
 .creator-preview-tools [role="alert"] { color: #e46a5d; }
+
+/* Creator profile controls: separate play and pin buttons. */
+.creator-profile-video { display: grid; gap: 5px; align-content: start; min-width: 0; }
+.creator-profile-video > button { width: 100%; }
+.creator-profile-videos .profile-pin-button { display: flex; justify-content: center; align-items: center; gap: 5px; }
+.creator-profile-pinned, .cover-pinned { display: inline-flex; align-items: center; gap: 4px; }
+.cover-pinned { position: absolute; top: 42px; left: 10px; z-index: 2; padding: 4px 7px; border-radius: 8px; color: #fff; background: rgba(0,0,0,.65); font-size: 11px; }
+.verified-check { margin-left: 4px; background: #1676da; vertical-align: middle; flex-shrink: 0; }
