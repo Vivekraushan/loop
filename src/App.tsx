@@ -453,6 +453,9 @@ function VideoPlayer({
   purchasePending,
   purchased,
   signedIn,
+  canEditPoster,
+  onPosterUpdated,
+  onPreviewUpdated,
   onWatchPosition,
 }: {
   video: Video
@@ -461,6 +464,9 @@ function VideoPlayer({
   purchasePending: boolean
   purchased: boolean
   signedIn: boolean
+  canEditPoster: boolean
+  onPosterUpdated: (videoId: string, version: string) => void
+  onPreviewUpdated: (videoId: string, seconds: number) => void
   onWatchPosition: (positionSeconds: number, completed: boolean) => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -473,6 +479,21 @@ function VideoPlayer({
   const [selectedQuality, setSelectedQuality] = useState('auto')
   const [playbackSpeed, setPlaybackSpeed] = useState('1')
   const lastWatchUpdateRef = useRef(0)
+  const [posterSaving, setPosterSaving] = useState(false)
+  const [posterFeedback, setPosterFeedback] = useState('')
+  const [posterError, setPosterError] = useState(false)
+  const [mediaDuration, setMediaDuration] = useState(0)
+  const [previewStart, setPreviewStart] = useState('0')
+  const [previewLength, setPreviewLength] = useState(String(Math.min(15, Math.max(1, video.previewSeconds ?? 8))))
+  const [previewConfirmed, setPreviewConfirmed] = useState(false)
+  const [previewSaving, setPreviewSaving] = useState(false)
+  const [previewFeedback, setPreviewFeedback] = useState('')
+  const [previewError, setPreviewError] = useState(false)
+  const start = Number(previewStart)
+  const length = Number(previewLength)
+  const validPreviewRange = previewStart !== '' && previewLength !== '' &&
+    Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(length) &&
+    length >= 1 && length <= 15 && start + length <= Math.floor(mediaDuration)
 
   useEffect(() => {
     const player = videoRef.current
@@ -600,6 +621,71 @@ function VideoPlayer({
     }
   }, [video, playbackAttempt])
 
+  async function saveCurrentPoster() {
+    const player = videoRef.current
+    if (!canEditPoster || previewPlayback || !player || posterSaving) return
+    setPosterFeedback('')
+    setPosterError(false)
+    setPosterSaving(true)
+    try {
+      if (player.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || player.seeking ||
+          !player.videoWidth || !player.videoHeight) throw new Error('Wait for the selected frame to finish loading.')
+      player.pause()
+      const scale = Math.min(1, 1280 / Math.max(player.videoWidth, player.videoHeight))
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.floor(player.videoWidth * scale))
+      canvas.height = Math.max(1, Math.floor(player.videoHeight * scale))
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('Frame capture is not available on this browser.')
+      context.drawImage(player, 0, 0, canvas.width, canvas.height)
+      const encode = (quality: number) => new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not capture this frame.')), 'image/jpeg', quality)
+      })
+      let jpeg = await encode(0.82)
+      if (jpeg.size > 512 * 1024) jpeg = await encode(0.62)
+      if (!jpeg.size || jpeg.size > 512 * 1024) throw new Error('The captured frame is too large. Try another frame.')
+      const result = responseRecord(await apiFetch(`/v1/videos/${video.id}/poster`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'image/jpeg' },
+        body: jpeg,
+      }))
+      if (typeof result.version !== 'string' || !/^[0-9a-f-]{36}$/i.test(result.version)) {
+        throw new Error('The server returned an invalid thumbnail update.')
+      }
+      onPosterUpdated(video.id, result.version)
+      setPosterFeedback('Thumbnail saved.')
+    } catch (error: unknown) {
+      setPosterError(true)
+      setPosterFeedback(error instanceof Error ? error.message : 'Could not save thumbnail.')
+    } finally {
+      setPosterSaving(false)
+    }
+  }
+
+  async function saveSelectedPreview() {
+    if (!canEditPoster || previewPlayback || previewSaving || !validPreviewRange || !previewConfirmed || playbackError) return
+    setPreviewSaving(true)
+    setPreviewFeedback('')
+    setPreviewError(false)
+    try {
+      videoRef.current?.pause()
+      const result = responseRecord(await apiFetch(`/v1/videos/${video.id}/preview`, {
+        method: 'PUT', body: JSON.stringify({ startSeconds: start, durationSeconds: length, confirmPublicPreview: true }),
+      }))
+      if (typeof result.version !== 'string' || !/^[0-9a-f-]{36}$/i.test(result.version) || result.previewSeconds !== length) {
+        throw new Error('The server returned an invalid preview update.')
+      }
+      onPreviewUpdated(video.id, length)
+      setPreviewFeedback('Preview published. It will play in the feed and Explore.')
+      setPreviewConfirmed(false)
+    } catch (error: unknown) {
+      setPreviewError(true)
+      setPreviewFeedback(error instanceof Error ? error.message : 'Could not save preview. Try again.')
+    } finally {
+      setPreviewSaving(false)
+    }
+  }
+
   function reportMediaElementError(error: MediaError | null) {
     if (error?.code === MediaError.MEDIA_ERR_NETWORK) {
       setPlaybackError('The video could not be downloaded. Check your connection and try again.')
@@ -626,6 +712,11 @@ function VideoPlayer({
           muted
           playsInline
           poster={video.thumbnail}
+          crossOrigin={canEditPoster ? 'anonymous' : undefined}
+          onDurationChange={(event) => {
+            const duration = event.currentTarget.duration
+            setMediaDuration(Number.isFinite(duration) ? duration : 0)
+          }}
           onWaiting={() => setIsBuffering(true)}
           onCanPlay={() => setIsBuffering(false)}
           onPlaying={() => {
@@ -688,6 +779,49 @@ function VideoPlayer({
             </select>
           </label>
         </div>
+        {canEditPoster && !previewPlayback && (
+          <div className="creator-poster-tools">
+            <button type="button" className="button" onClick={() => void saveCurrentPoster()} disabled={posterSaving || Boolean(playbackError) || isBuffering}>
+              {posterSaving ? 'Saving thumbnail…' : 'Use current frame as thumbnail'}
+            </button>
+            <span>Seek to the frame you want before saving.</span>
+            {posterFeedback && <p role={posterError ? 'alert' : 'status'}>{posterFeedback}</p>}
+          </div>
+        )}
+        {canEditPoster && !previewPlayback && (
+          <section className="creator-preview-tools" aria-label="Edit public preview">
+            <h3>Choose video preview</h3>
+            <p>Publish a 1–15 second clip from this video. Anyone can watch this selected clip, including viewers who have not purchased exclusive content.</p>
+            <div className="creator-preview-fields">
+              <label>Start (seconds)
+                <input type="number" min={0} max={Math.max(0, Math.floor(mediaDuration) - 1)} step={1}
+                  value={previewStart} disabled={previewSaving}
+                  onChange={event => { setPreviewStart(event.target.value); setPreviewConfirmed(false) }} />
+              </label>
+              <label>Length (seconds)
+                <input type="number" min={1} max={15} step={1}
+                  value={previewLength} disabled={previewSaving}
+                  onChange={event => { setPreviewLength(event.target.value); setPreviewConfirmed(false) }} />
+              </label>
+              <button className="button" type="button" disabled={previewSaving || !mediaDuration || Boolean(playbackError)}
+                onClick={() => {
+                  const player = videoRef.current
+                  if (!player) return
+                  player.pause()
+                  setPreviewStart(String(Math.floor(player.currentTime)))
+                  setPreviewConfirmed(false)
+                }}>Use current position</button>
+            </div>
+            {validPreviewRange ? <p>{formatDuration(start)} – {formatDuration(start + length)}</p> : <p>Choose a range inside your video.</p>}
+            <label className="preview-confirm">
+              <input type="checkbox" checked={previewConfirmed} disabled={previewSaving || !validPreviewRange}
+                onChange={event => setPreviewConfirmed(event.target.checked)} /> I want this clip to be public.
+            </label>
+            <button className="button" type="button" disabled={previewSaving || !validPreviewRange || !previewConfirmed || Boolean(playbackError)}
+              onClick={() => void saveSelectedPreview()}>{previewSaving ? 'Creating preview… keep this player open' : 'Publish selected preview'}</button>
+            {previewFeedback && <p role={previewError ? 'alert' : 'status'}>{previewFeedback}</p>}
+          </section>
+        )}
         {isBuffering && !playbackError && (
           <div className="video-buffering" role="status"><span className="loading-spinner" /> Buffering…</div>
         )}
@@ -1760,16 +1894,23 @@ function App() {
 
   function handleVideoFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0] ?? null
-    setSelectedUploadFile(file)
+    setSelectedUploadFile(file && file.size <= 500 * 1024 * 1024 ? file : null)
     setUploadDuration(0)
     setUploadMessage('')
     if (!file) return
+    if (file.size > 500 * 1024 * 1024) {
+      event.target.value = ''
+      setUploadMessage('Video must be no larger than 500 MB (500 MiB).')
+      setUploadMessageError(true)
+      return
+    }
     const url = URL.createObjectURL(file)
     const probe = document.createElement('video')
     probe.preload = 'metadata'
     probe.onloadedmetadata = () => {
-      const duration = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 0
+      const duration = Number.isFinite(probe.duration) && probe.duration >= 1 ? Math.ceil(probe.duration) : 0
       setUploadDuration(duration)
+      if (duration > 0) setUploadPreviewSeconds(previous => String(Math.min(Math.max(1, Number(previous) || 15), duration, 120)))
       setUploadFormat(duration > 120 ? 'long' : 'short')
       URL.revokeObjectURL(url)
     }
@@ -1799,7 +1940,8 @@ function App() {
     const file = selectedUploadFile
     const title = uploadTitle.trim()
     const category = uploadCategory.trim()
-    const previewSeconds = Number(uploadPreviewSeconds)
+    const requestedPreviewSeconds = Number(uploadPreviewSeconds)
+    const previewSeconds = Number.isSafeInteger(requestedPreviewSeconds) ? Math.min(requestedPreviewSeconds, uploadDuration) : requestedPreviewSeconds
     const priceRupees = Number(uploadPrice)
     const priceMinor = uploadVisibility === 'exclusive' ? Math.round(priceRupees * 100) : null
     const contentType = file?.type || (
@@ -1813,12 +1955,17 @@ function App() {
       setUploadMessageError(true)
       return
     }
-    if (uploadDuration < 30 || uploadDuration > 1800) {
-      setUploadMessage('Videos must be between 30 seconds and 30 minutes.')
+    if (file.size < 1 || file.size > 500 * 1024 * 1024) {
+      setUploadMessage('Video must be no larger than 500 MB (500 MiB).')
       setUploadMessageError(true)
       return
     }
-    if ((uploadFormat === 'short' && uploadDuration > 120) || (uploadFormat === 'long' && uploadDuration < 121)) {
+    if (uploadDuration < 1 || uploadDuration > 1800) {
+      setUploadMessage('Videos must be between 1 second and 30 minutes.')
+      setUploadMessageError(true)
+      return
+    }
+    if (uploadFormat === 'short' && uploadDuration > 120) {
       setUploadMessage('Choose the format that matches the video duration.')
       setUploadMessageError(true)
       return
@@ -2720,8 +2867,8 @@ function App() {
               <div className="upload-form-row">
                 <label htmlFor="video-format">Format</label>
                 <select id="video-format" value={uploadFormat} onChange={(event) => setUploadFormat(event.target.value as 'short' | 'long')}>
-                  <option value="short">Short · 30–120 sec</option>
-                  <option value="long">Full length · 2–30 min</option>
+                  <option value="short">Short · 1–120 sec</option>
+                  <option value="long">Full length · up to 30 min</option>
                 </select>
               </div>
               <div className="upload-form-row">
@@ -2997,12 +3144,20 @@ function App() {
 
       {activeVideo && (
         <VideoPlayer
+          key={activeVideo.id}
           video={activeVideo}
           onClose={() => setActiveVideo(null)}
           onPurchase={(video) => void handlePurchase(video)}
           purchasePending={purchasePendingId === activeVideo.id}
           purchased={Boolean(activeVideo.purchasedByMe || purchasedVideoIds.has(activeVideo.id))}
           signedIn={signedIn}
+          canEditPoster={!activeVideo.isDemo && Boolean(session?.user.id && activeVideo.creatorId === session.user.id)}
+          onPosterUpdated={(videoId, version) => {
+            setFeedVideos(current => current.map(video => video.id === videoId ? { ...video, thumbnail: `${video.thumbnail.split('?')[0]}?v=${encodeURIComponent(version)}` } : video))
+          }}
+          onPreviewUpdated={(videoId, seconds) => {
+            setFeedVideos(current => current.map(video => video.id === videoId ? { ...video, previewSeconds: seconds } : video))
+          }}
           onWatchPosition={(positionSeconds, completed) => void handleWatchPosition(activeVideo, positionSeconds, completed)}
         />
       )}
@@ -3013,3 +3168,4 @@ function App() {
 }
 
 export default App
+

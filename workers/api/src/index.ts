@@ -41,6 +41,8 @@ type VideoRow = {
   price_minor: number | null
 }
 
+type WorkerContext = { waitUntil(promise: Promise<unknown>): void }
+
 type PlaybackClaims = {
   videoId: string
   userId: string | null
@@ -162,7 +164,7 @@ function limitStream(body: ReadableStream<Uint8Array>, maximumBytes: number): Re
   })
 }
 
-async function readLimitedBody(request: Request, maximumBytes: number): Promise<Uint8Array> {
+async function readLimitedBody(request: Request | Response, maximumBytes: number): Promise<Uint8Array> {
   if (!request.body) throw new ApiError('Request body is missing.')
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []
@@ -294,16 +296,17 @@ function rewritePlaylist(
   }).join('\n')
 }
 
-async function getPlayback(request: Request, env: Env, videoId: string): Promise<Response> {
+async function getPlayback(request: Request, env: Env, videoId: string, ctx: WorkerContext): Promise<Response> {
   const user = await authUser(request, env, true)
   await enforceRateLimit(request, env, 'playback-init', user?.id)
   const video = await loadVideo(env, videoId)
   if (video.status !== 'ready') throw new ApiError('This video is not ready to play.', 409, 'video_not_ready')
 
-  const entitled = video.visibility === 'exclusive' && user?.id !== video.creator_id && user
+  const previewOnly = new URL(request.url).searchParams.get('preview') === '1'
+  // Explicit previews are never full access, even for an entitled viewer.
+  const entitled = !previewOnly && video.visibility === 'exclusive' && user && user.id !== video.creator_id
     ? await userHasEntitlement(env, user.id, video.id)
     : false
-  const previewOnly = new URL(request.url).searchParams.get('preview') === '1'
   const mode = previewOnly ? 'preview' : playbackModeForViewer(
     video.visibility === 'exclusive' ? 'exclusive' : 'public',
     user?.id ?? null,
@@ -318,7 +321,6 @@ async function getPlayback(request: Request, env: Env, videoId: string): Promise
       'media_not_found',
     )
   }
-  await recordVideoView(request, env, video, user)
   const token = await signPlaybackToken(env, {
     videoId: video.id,
     userId: user?.id ?? null,
@@ -332,6 +334,11 @@ async function getPlayback(request: Request, env: Env, videoId: string): Promise
     `/v1/media/${encodeURIComponent(video.id)}/${mode}/${encodePath(manifestPath)}?token=${encodeURIComponent(token)}`,
     request.url,
   )
+  // Analytics is best effort and must not delay a usable, authorized manifest.
+  // Keep the Worker alive for the existing deduplicated view write.
+  ctx.waitUntil(recordVideoView(request, env, video, user).catch(() => {
+    console.warn('Could not record video view', 'analytics_error')
+  }))
   return jsonResponse(request, env, 200, {
     manifestUrl: manifestUrl.href,
     expiresInSeconds: 600,
@@ -372,7 +379,12 @@ async function getMediaAsset(
   if (!expectedRootKey || claims.rootKey !== expectedRootKey) {
     throw new ApiError('Playback link is no longer valid. Reopen the video.', 401, 'invalid_playback_token')
   }
-  const entitled = claims.userId ? await userHasEntitlement(env, claims.userId, video.id) : false
+  // Only exclusive full media for a non-owner can depend on a purchase.
+  // Continue to load the current video and recheck active purchases for every such asset.
+  const entitled = video.visibility === 'exclusive' && claims.mode === 'full' &&
+    claims.userId && claims.userId !== video.creator_id
+    ? await userHasEntitlement(env, claims.userId, video.id)
+    : false
   if (!canReadMediaAsset(
     video.visibility === 'exclusive' ? 'exclusive' : 'public',
     claims.mode,
@@ -414,8 +426,236 @@ async function getPoster(request: Request, env: Env, videoId: string): Promise<R
   if (!object?.body) throw new ApiError('Poster not found.', 404, 'not_found')
   const headers = headersForCors(request, env)
   headers.set('Content-Type', contentTypeForAsset(video.poster_key))
+  headers.set('X-Content-Type-Options', 'nosniff')
   headers.set('Cache-Control', 'public, max-age=300')
   return new Response(object.body, { status: 200, headers })
+}
+
+// These limits also bound the cost and decoded size of creator-selected posters.
+const maxPosterBytes = 512 * 1024
+const maxPosterDimension = 1280
+
+function validPosterJpeg(bytes: Uint8Array): boolean {
+  if (bytes.length < 20 || bytes[0] !== 0xff || bytes[1] !== 0xd8 ||
+      bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return false
+  // Require a baseline/progressive JPEG frame header with sane dimensions before
+  // the first scan. This is a structural/size check, not a full image decoder.
+  let offset = 2
+  let foundFrame = false
+  while (offset + 3 < bytes.length) {
+    if (bytes[offset++] !== 0xff) return false
+    while (bytes[offset] === 0xff) offset++
+    const marker = bytes[offset++]
+    if (marker === 0xd9 || marker === 0x00 || marker === 0xd8) return false
+    const length = (bytes[offset] << 8) | bytes[offset + 1]
+    if (length < 2 || offset + length > bytes.length - 2) return false
+    if (marker === 0xc0 || marker === 0xc2) {
+      if (foundFrame || length < 11 || bytes[offset + 2] !== 8) return false
+      const height = (bytes[offset + 3] << 8) | bytes[offset + 4]
+      const width = (bytes[offset + 5] << 8) | bytes[offset + 6]
+      const components = bytes[offset + 7]
+      if (width < 1 || height < 1 || width > maxPosterDimension || height > maxPosterDimension ||
+          ![1, 3].includes(components) || length !== 8 + 3 * components) return false
+      foundFrame = true
+    }
+    if (marker === 0xda) return foundFrame && offset + length < bytes.length - 2
+    offset += length
+  }
+  return false
+}
+
+async function updatePoster(request: Request, env: Env, videoId: string): Promise<Response> {
+  const user = await authUser(request, env)
+  if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
+  await enforceRateLimit(request, env, 'poster-edit', user.id)
+  const video = await loadVideo(env, videoId)
+  if (video.creator_id !== user.id) throw new ApiError('Video not found.', 404, 'not_found')
+  if (video.status !== 'ready' || !video.poster_key) {
+    throw new ApiError('This video is not ready for thumbnail editing.', 409, 'video_not_ready')
+  }
+  const type = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
+  if (type !== 'image/jpeg') throw new ApiError('Thumbnail must be a JPEG image.', 415, 'invalid_poster')
+  const bytes = await readLimitedBody(request, maxPosterBytes)
+  if (!validPosterJpeg(bytes)) throw new ApiError('Thumbnail is invalid or too large.', 400, 'invalid_poster')
+
+  const prefix = `processed/${video.creator_id}/${video.id}/posters/`
+  const version = crypto.randomUUID()
+  const key = `${prefix}${version}.jpg`
+  const buffer = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(buffer).set(bytes)
+  const bucket = mediaBucket(env)
+  await bucket.put(key, buffer, { httpMetadata: { contentType: 'image/jpeg', cacheControl: 'private, max-age=300' } })
+  // Compare-and-swap the existing pointer. A concurrent edit cannot overwrite
+  // the winner's pointer or delete its thumbnail. Keep the original default.
+  let updated: Record<string, unknown>[]
+  try {
+    updated = asRows(await dbRequest(env,
+      `videos?id=eq.${encodeURIComponent(video.id)}&creator_id=eq.${encodeURIComponent(user.id)}&status=eq.ready&poster_key=eq.${encodeURIComponent(video.poster_key)}&select=id`, {
+        method: 'PATCH', headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ poster_key: key }),
+      }))
+  } catch (error: unknown) {
+    // The database might have committed despite a connection failure. Never
+    // delete a potentially referenced object. Log for later orphan cleanup.
+    console.warn('Poster pointer update uncertain', video.id, version)
+    throw error
+  }
+  if (updated.length !== 1) {
+    // Zero updated rows proves this key wasn't published by the conditional update.
+    if (updated.length === 0) {
+      try { await bucket.delete(key) } catch { console.warn('Could not remove unpublished poster', video.id, version) }
+    }
+    throw new ApiError('The thumbnail changed. Reopen the video and try again.', 409, 'poster_conflict')
+  }
+  // Only remove a prior generated custom poster, once the new pointer commits.
+  const previous = video.poster_key.slice(prefix.length)
+  if (video.poster_key.startsWith(prefix) && /^[0-9a-f-]{36}\.jpg$/i.test(previous) && uuid(previous.slice(0, -4))) {
+    try { await bucket.delete(video.poster_key) } catch { console.warn('Could not remove previous custom poster', video.id) }
+  }
+  return jsonResponse(request, env, 200, { version })
+}
+
+// Creator-selected previews are deliberately short and use a small, independent
+// copy of the existing 360p rendition. Never publish a pointer into full media.
+const maxPreviewEditSeconds = 15
+const maxPreviewEditBytes = 2 * 1024 * 1024
+const previewSegmentName = (index: number) => `segment_${String(index).padStart(5, '0')}.ts`
+
+function decodePreviewEdit(value: unknown, videoId: string, jobId: string, seconds: number) {
+  const row = asRecord(value)
+  const invalid = () => new ApiError('The processor returned an invalid preview.', 502, 'invalid_preview_output')
+  if (row.videoId !== videoId || row.jobId !== jobId || !Array.isArray(row.segments) ||
+      row.segments.length < 1 || row.segments.length > 5) throw invalid()
+  let total = 0
+  let duration = 0
+  const segments = row.segments.map((value: unknown, index: number) => {
+    const segment = asRecord(value)
+    if (typeof segment.duration !== 'number' || !Number.isFinite(segment.duration) ||
+        segment.duration < 0.001 || segment.duration > 5 ||
+        typeof segment.data !== 'string' || segment.data.length > Math.ceil(maxPreviewEditBytes / 3) * 4 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(segment.data)) throw invalid()
+    let raw: string
+    try { raw = atob(segment.data) } catch { throw invalid() }
+    total += raw.length
+    duration += segment.duration
+    if (total > maxPreviewEditBytes || raw.length < 188 || raw.length % 188 !== 0) throw invalid()
+    const buffer = new ArrayBuffer(raw.length)
+    const bytes = new Uint8Array(buffer)
+    for (let offset = 0; offset < raw.length; offset++) {
+      bytes[offset] = raw.charCodeAt(offset)
+      if (offset % 188 === 0 && bytes[offset] !== 0x47) throw invalid()
+    }
+    return { name: previewSegmentName(index), duration: segment.duration, buffer }
+  })
+  if (Math.abs(duration - seconds) > 0.25) throw invalid()
+  // Construct the public-facing playlist here from known names and durations.
+  // No processor-supplied URI, arbitrary R2 key or HLS directive is accepted.
+  const playlist = ['#EXTM3U', '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:' + Math.ceil(Math.max(...segments.map(s => s.duration))),
+    '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-INDEPENDENT-SEGMENTS',
+    ...segments.flatMap(s => ['#EXTINF:' + s.duration.toFixed(6) + ',', s.name]), '#EXT-X-ENDLIST', ''].join('\n')
+  return { segments, playlist }
+}
+
+async function removeCustomPreview(env: Env, prefix: string): Promise<void> {
+  const bucket = mediaBucket(env)
+  // Only versioned edit directories that this API exclusively creates reach
+  // here. The original generated preview and all full-video objects are kept.
+  const keys = ['index.m3u8', ...Array.from({ length: 5 }, (_, i) => previewSegmentName(i))]
+  const outcomes = await Promise.allSettled(keys.map(name => bucket.delete(`${prefix}/${name}`)))
+  if (outcomes.some(result => result.status === 'rejected')) console.warn('Custom preview cleanup incomplete', prefix)
+}
+
+async function updatePreview(request: Request, env: Env, videoId: string): Promise<Response> {
+  const user = await authUser(request, env)
+  if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
+  await enforceRateLimit(request, env, 'preview-edit', user.id)
+  const video = await loadVideo(env, videoId)
+  if (video.creator_id !== user.id) throw new ApiError('Video not found.', 404, 'not_found')
+  const fullPrefix = `processed/${video.creator_id}/${video.id}/full`
+  if (video.status !== 'ready' || video.hls_key !== fullPrefix + '/master.m3u8') {
+    throw new ApiError('This video is not ready for preview editing.', 409, 'video_not_ready')
+  }
+  let data: Record<string, unknown>
+  try { data = asRecord(JSON.parse(new TextDecoder().decode(await readLimitedBody(request, 1024)))) }
+  catch (error) {
+    if (error instanceof ApiError) throw error
+    throw new ApiError('Invalid preview selection.')
+  }
+  const start = data.startSeconds
+  const duration = data.durationSeconds
+  if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 ||
+      typeof duration !== 'number' || !Number.isSafeInteger(duration) ||
+      duration < 1 || duration > maxPreviewEditSeconds ||
+      start + duration > Math.min(video.duration_seconds, 1800) || data.confirmPublicPreview !== true) {
+    throw new ApiError('Choose a public preview of 1–15 seconds within your video and confirm publishing.', 400, 'invalid_preview_range')
+  }
+  const bucket = mediaBucket(env)
+  const processor = new URL(requiredEnv(env.FFMPEG_PROCESSOR_URL, 'FFMPEG_PROCESSOR_URL'))
+  if (processor.pathname !== '/process' || processor.search || processor.hash || processor.username || processor.password) {
+    throw new ApiError('Preview processing is not configured.', 503, 'processing_unavailable')
+  }
+  processor.pathname = '/preview-edit'
+  const jobId = crypto.randomUUID()
+  const body = JSON.stringify({ jobId, videoId: video.id, sourcePrefix: fullPrefix, startSeconds: start, durationSeconds: duration })
+  const signature = await hmacHex(requiredEnv(env.PROCESSOR_SHARED_SECRET, 'PROCESSOR_SHARED_SECRET'), body)
+  let generated: Response
+  try {
+    generated = await fetch(processor, {
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(85_000),
+      headers: { 'Content-Type': 'application/json', 'X-Loop-Processor-Signature': signature }, body,
+    })
+  } catch {
+    throw new ApiError('Preview processing is unavailable. Your current preview is unchanged.', 503, 'processor_unavailable')
+  }
+  if (generated.status === 503) throw new ApiError('The video processor is busy. Try again shortly.', 503, 'processor_busy')
+  if (!generated.ok) throw new ApiError('Could not generate this preview. Try another selection.', 502, 'preview_processing_failed')
+  let decoded: ReturnType<typeof decodePreviewEdit>
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(await readLimitedBody(generated, 3 * 1024 * 1024)))
+    decoded = decodePreviewEdit(payload, video.id, jobId, duration)
+  } catch {
+    throw new ApiError('The processor returned an invalid preview. Your current preview is unchanged.', 502, 'invalid_preview_output')
+  }
+  const base = `processed/${video.creator_id}/${video.id}/preview-edits/`
+  const prefix = base + jobId
+  const key = prefix + '/index.m3u8'
+  try {
+    for (const segment of decoded.segments) {
+      await bucket.put(prefix + '/' + segment.name, segment.buffer, { httpMetadata: { contentType: 'video/mp2t', cacheControl: 'private, max-age=60' } })
+    }
+    const playlist = new TextEncoder().encode(decoded.playlist)
+    const playlistBuffer = new ArrayBuffer(playlist.byteLength)
+    new Uint8Array(playlistBuffer).set(playlist)
+    await bucket.put(key, playlistBuffer, { httpMetadata: { contentType: 'application/vnd.apple.mpegurl', cacheControl: 'private, max-age=60' } })
+  } catch (error) {
+    await removeCustomPreview(env, prefix)
+    throw error
+  }
+  // Compare-and-swap the current pointer; never overwrite a concurrent edit,
+  // a new encoding, or a video whose visibility/ownership/status has changed.
+  let updated: Record<string, unknown>[]
+  try {
+    const current = video.preview_key === null ? 'is.null' : 'eq.' + encodeURIComponent(video.preview_key)
+    updated = asRows(await dbRequest(env,
+      `videos?id=eq.${encodeURIComponent(video.id)}&creator_id=eq.${encodeURIComponent(user.id)}&status=eq.ready&visibility=eq.${encodeURIComponent(video.visibility)}&hls_key=eq.${encodeURIComponent(video.hls_key)}&preview_key=${current}&select=id`, {
+        method: 'PATCH', headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ preview_key: key, preview_seconds: duration }),
+      }))
+  } catch (error) {
+    // The commit may have succeeded. Never delete a potentially live preview.
+    console.warn('Preview pointer update uncertain', video.id, jobId)
+    throw error
+  }
+  if (updated.length !== 1) {
+    if (updated.length === 0) await removeCustomPreview(env, prefix)
+    throw new ApiError('The video changed. Reopen it and try again.', 409, 'preview_conflict')
+  }
+  const previous = video.preview_key?.startsWith(base) ? video.preview_key.slice(base.length).split('/') : []
+  if (previous.length === 2 && uuid(previous[0]) && previous[1] === 'index.m3u8' && previous[0] !== jobId) {
+    await removeCustomPreview(env, base + previous[0])
+  }
+  return jsonResponse(request, env, 200, { version: jobId, previewSeconds: duration })
 }
 
 function extensionForImage(type: string): string {
@@ -595,6 +835,9 @@ async function enforceUploadQuota(env: Env, userId: string, requestedBytes: numb
   }
 }
 
+const maxVideoBytes = 500 * 1024 * 1024
+const uploadPartBytes = 16 * 1024 * 1024
+
 async function createVideoUpload(request: Request, env: Env): Promise<Response> {
   const user = await authUser(request, env)
   if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
@@ -607,7 +850,8 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
   const durationSeconds = data.durationSeconds
   const visibility = data.visibility === undefined ? 'public' : data.visibility
   const priceMinor = data.priceMinor === undefined ? null : data.priceMinor
-  const previewSeconds = data.previewSeconds === undefined ? 15 : data.previewSeconds
+  const previewSeconds = data.previewSeconds === undefined
+    ? Math.min(15, typeof durationSeconds === 'number' ? durationSeconds : 15) : data.previewSeconds
   const category = typeof data.category === 'string' ? data.category.trim() : 'General'
   const totalBytes = data.totalBytes
   const contentType = data.contentType
@@ -617,10 +861,10 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
     throw new ApiError('Video duration is required.')
   }
   if (
-    (format === 'short' && (durationSeconds < 30 || durationSeconds > 120)) ||
-    (format === 'long' && (durationSeconds < 121 || durationSeconds > 1800))
+    (format === 'short' && (durationSeconds < 1 || durationSeconds > 120)) ||
+    (format === 'long' && (durationSeconds < 1 || durationSeconds > 1800))
   ) {
-    throw new ApiError('Short videos must be 30–120 seconds and full-length videos 121 seconds–30 minutes.')
+    throw new ApiError('Short videos must be 1–120 seconds and full-length videos 1 second–30 minutes.')
   }
   if (visibility !== 'public' && visibility !== 'exclusive') throw new ApiError('Choose public or exclusive visibility.')
   if (visibility === 'exclusive' && !paymentsEnabled(env.PAYMENTS_ENABLED)) {
@@ -636,8 +880,8 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
     throw new ApiError('Preview length must be between 1 second and 2 minutes.')
   }
   if (category.length < 1 || category.length > 48) throw new ApiError('Category must be between 1 and 48 characters.')
-  if (typeof totalBytes !== 'number' || !Number.isInteger(totalBytes) || totalBytes < 1 || totalBytes > 2 * 1024 * 1024 * 1024) {
-    throw new ApiError('Video must be no larger than 2 GB.')
+  if (typeof totalBytes !== 'number' || !Number.isInteger(totalBytes) || totalBytes < 1 || totalBytes > maxVideoBytes) {
+    throw new ApiError('Video must be no larger than 500 MB (500 MiB).')
   }
   const acceptedTypes = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska'])
   if (typeof contentType !== 'string' || !acceptedTypes.has(contentType.toLowerCase())) {
@@ -677,7 +921,7 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
     await multipart.abort()
     throw error
   }
-  return jsonResponse(request, env, 201, { videoId, uploadId, partSizeBytes: 16 * 1024 * 1024 })
+  return jsonResponse(request, env, 201, { videoId, uploadId, partSizeBytes: uploadPartBytes })
 }
 
 async function getUpload(request: Request, env: Env, uploadId: string): Promise<Response> {
@@ -719,16 +963,14 @@ async function putUploadPart(
   const upload = await loadUpload(env, uploadId, user.id)
   await expireIncompleteUpload(env, upload)
   if (upload.status !== 'uploading') throw new ApiError('This upload is no longer accepting parts.', 409, 'upload_closed')
-  if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) throw new ApiError('Invalid part number.')
-  const contentLengthHeader = request.headers.get('Content-Length')
-  const contentLength = contentLengthHeader === null ? null : Number(contentLengthHeader)
-  if ((contentLength !== null && (!Number.isFinite(contentLength) || contentLength < 1)) ||
-    (contentLength !== null && contentLength > 100 * 1024 * 1024)) {
-    throw new ApiError('Each upload part must be no larger than 100 MB.')
-  }
-  if (!request.body) throw new ApiError('Upload part body is missing.')
-  const bytes = await readLimitedBody(request, 100 * 1024 * 1024)
-  if (bytes.byteLength === 0) throw new ApiError('Upload part body is empty.')
+  if (upload.total_bytes > maxVideoBytes) throw new ApiError('Upload exceeds the 500 MB limit.', 413, 'payload_too_large')
+  const expectedParts = Math.ceil(upload.total_bytes / uploadPartBytes)
+  if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > expectedParts) throw new ApiError('Invalid part number.')
+  const expectedBytes = Math.min(uploadPartBytes, upload.total_bytes - (partNumber - 1) * uploadPartBytes)
+  const contentLength = request.headers.get('Content-Length')
+  if (contentLength !== null && Number(contentLength) !== expectedBytes) throw new ApiError('Upload part does not match its reserved size.', 400, 'parts_mismatch')
+  const bytes = await readLimitedBody(request, expectedBytes)
+  if (bytes.byteLength !== expectedBytes) throw new ApiError('Upload part does not match its reserved size.', 400, 'parts_mismatch')
   const multipart = mediaBucket(env).resumeMultipartUpload(upload.source_key, upload.multipart_upload_id)
   // Pass a known-length ArrayBuffer to R2. A newly wrapped ReadableStream has
   // no declared length and is rejected by the Workers R2 multipart API.
@@ -765,6 +1007,7 @@ async function completeVideoUpload(request: Request, env: Env, uploadId: string)
   const upload = await loadUpload(env, uploadId, user.id)
   await expireIncompleteUpload(env, upload)
   const data = await requestJson(request)
+  if (upload.total_bytes > maxVideoBytes) throw new ApiError('Upload exceeds the 500 MB limit.', 413, 'payload_too_large')
 
   if (upload.status === 'uploading') {
     const bucket = mediaBucket(env)
@@ -775,7 +1018,7 @@ async function completeVideoUpload(request: Request, env: Env, uploadId: string)
       }
     } else {
       const suppliedParts = parseParts(data.parts)
-      const expectedPartCount = Math.ceil(upload.total_bytes / (16 * 1024 * 1024))
+      const expectedPartCount = Math.ceil(upload.total_bytes / uploadPartBytes)
       if (suppliedParts.length !== expectedPartCount) {
         throw new ApiError('Some upload parts are missing. Resume the upload and try again.', 409, 'parts_mismatch')
       }
@@ -823,62 +1066,125 @@ async function deleteVideoUpload(request: Request, env: Env, uploadId: string): 
   return jsonResponse(request, env, 200, { deleted: true })
 }
 
+const maxDispatchAttempts = 10
+
+function retryDelay(attempt: number): number {
+  return Math.min(30 * 2 ** Math.min(5, Math.max(0, attempt - 1)), 600)
+}
+
+async function finishJob(env: Env, job: Record<string, unknown>, attempt: number, status: 'ready' | 'failed',
+  output?: { hlsKey: string; posterKey: string; previewKey: string | null; durationSeconds: number; previewSeconds: number },
+  errorCode?: string): Promise<string> {
+  const result = await dbRequest(env, 'rpc/finalize_video_processing_job', {
+    method: 'POST', body: JSON.stringify({
+      p_job_id: job.id, p_video_id: job.video_id, p_upload_id: job.upload_id,
+      p_attempt: attempt, p_status: status, p_hls_key: output?.hlsKey ?? null,
+      p_poster_key: output?.posterKey ?? null, p_preview_key: output?.previewKey ?? null,
+      p_duration_seconds: output?.durationSeconds ?? null, p_preview_seconds: output?.previewSeconds ?? null,
+      p_error_code: errorCode ?? null,
+    }),
+  })
+  if (typeof result !== 'string' || !['ready', 'failed', 'stale', 'already_ready', 'already_failed'].includes(result)) throw new ApiError('Invalid processing completion result.', 502, 'invalid_job_result')
+  return result
+}
+
+// Cloudflare Workers may reject redirect: 'error' without a compatibility flag.
+// Manual redirects retain the no-forwarding security boundary; non-2xx is rejected.
+async function processorHealth(processorUrl: string): Promise<'idle' | 'busy' | 'unavailable'> {
+  try {
+    const response = await fetch(new URL('/health', processorUrl).href, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(80_000) })
+    if (!response.ok) return 'unavailable'
+    const state = asRecord(await response.json())
+    if (state.status !== 'ok' || typeof state.activeJobs !== 'number' || !Number.isSafeInteger(state.activeJobs) || state.activeJobs < 0) return 'unavailable'
+    return state.activeJobs === 0 ? 'idle' : 'busy'
+  } catch { return 'unavailable' }
+}
+
 async function dispatchVideoJob(message: QueueMessage, env: Env): Promise<void> {
   const data = asRecord(message.body)
   const jobId = requiredString(data.jobId, 'Job ID', 36)
   const videoId = requiredString(data.videoId, 'Video ID', 36)
   const uploadId = requiredString(data.uploadId, 'Upload ID', 36)
   if (![jobId, videoId, uploadId].every(uuid)) throw new ApiError('Video job metadata is invalid.', 400, 'invalid_job')
-  const jobRows = asRows(await dbRequest(
-    env,
-    `video_processing_jobs?select=id,video_id,upload_id,status,attempts&id=eq.${encodeURIComponent(jobId)}&video_id=eq.${encodeURIComponent(videoId)}&upload_id=eq.${encodeURIComponent(uploadId)}&limit=1`,
-  ))
-  if (!jobRows[0]) throw new ApiError('Video processing job not found.', 404, 'job_not_found')
-  if (jobRows[0].status !== 'queued') return
+  const rows = asRows(await dbRequest(env,
+    `video_processing_jobs?select=id,video_id,upload_id,status,attempts&id=eq.${encodeURIComponent(jobId)}&video_id=eq.${encodeURIComponent(videoId)}&upload_id=eq.${encodeURIComponent(uploadId)}&limit=1`))
+  const job = rows[0]
+  if (!job || job.status !== 'queued') return
+  if (typeof job.attempts !== 'number' || !Number.isSafeInteger(job.attempts) || job.attempts < 0) throw new ApiError('Invalid processing attempt.', 502)
+  if (job.attempts >= maxDispatchAttempts) {
+    await finishJob(env, job, job.attempts, 'failed', undefined, 'delivery_exhausted')
+    return
+  }
   const upload = await loadUpload(env, uploadId)
   const video = await loadVideo(env, videoId)
+  if (video.status !== 'processing' || upload.status !== 'processing') return
+  if (upload.total_bytes > maxVideoBytes) {
+    await finishJob(env, job, job.attempts, 'failed', undefined, 'source_too_large')
+    return
+  }
+  const source = await mediaBucket(env).head(upload.source_key)
+  if (!source || source.size !== upload.total_bytes) {
+    await finishJob(env, job, job.attempts, 'failed', undefined, 'source_missing_or_incomplete')
+    return
+  }
   const processorUrl = requiredEnv(env.FFMPEG_PROCESSOR_URL, 'FFMPEG_PROCESSOR_URL')
   const secret = requiredEnv(env.PROCESSOR_SHARED_SECRET, 'PROCESSOR_SHARED_SECRET')
   const apiOrigin = requiredEnv(env.API_ORIGIN, 'API_ORIGIN').replace(/\/+$/, '')
+  // A busy processor is not a failed dispatch. Let the queue back off
+  // without consuming the persisted attempt budget.
+  const health = await processorHealth(processorUrl)
+  if (health === 'busy') throw new ApiError('Processor is busy.', 503, 'processor_busy')
+  const attempt = job.attempts + 1
+  // CAS on the previous attempt makes a duplicated queue delivery harmless.
+  const claimed = asRows(await dbRequest(env,
+    `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.queued&attempts=eq.${job.attempts}`, {
+      method: 'PATCH', headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({ status: 'processing', attempts: attempt, started_at: new Date().toISOString() }),
+    }))
+  if (claimed.length !== 1) return
+
   const payload = JSON.stringify({
-    jobId,
-    videoId,
-    uploadId,
-    sourceKey: upload.source_key,
+    jobId, attempt, videoId, uploadId, sourceKey: upload.source_key,
     outputPrefix: `processed/${video.creator_id}/${video.id}`,
     callbackUrl: `${apiOrigin}/v1/internal/jobs/${jobId}/complete`,
-    metadata: {
-      format: video.format,
-      durationSeconds: video.duration_seconds,
-      visibility: video.visibility,
-      previewSeconds: video.preview_seconds,
-    },
+    metadata: { format: video.format, durationSeconds: video.duration_seconds, visibility: video.visibility, previewSeconds: video.preview_seconds },
   })
-  const signature = await hmacHex(secret, payload)
-  const claimed = asRows(await dbRequest(env, `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.queued`, {
-    method: 'PATCH',
-    headers: { Prefer: 'return=representation' },
-    body: JSON.stringify({
-      status: 'processing',
-      attempts: Number(jobRows[0].attempts ?? 0) + 1,
-      started_at: new Date().toISOString(),
-    }),
-  }))
-  if (claimed.length === 0) return
-
+  let deliveryUncertain = false
   try {
+    // Wake on demand, never continuously ping an idle free service.
+    if (health !== 'idle') throw new ApiError('Processor is waking or busy.', 503, 'processor_unavailable')
+    const signature = await hmacHex(secret, payload)
+    deliveryUncertain = true
     const response = await fetch(processorUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Loop-Processor-Signature': signature },
-      body: payload,
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(25_000),
+      headers: { 'Content-Type': 'application/json', 'X-Loop-Processor-Signature': signature }, body: payload,
     })
-    if (!response.ok) throw new ApiError('Video processor did not accept the job.', 502, 'processor_unavailable')
+    if (response.status === 202) return
+    // Explicit processor rejection is safe to retry; a gateway/network error
+    // may mean the job already started. Keep its attempt valid until recovery.
+    if (response.status === 503) {
+      try { deliveryUncertain = asRecord(await response.json()).error !== 'Processor is busy.' } catch { /* uncertain */ }
+    } else if ((response.status >= 300 && response.status < 400) || [400, 401, 413].includes(response.status)) {
+      deliveryUncertain = false
+    }
+    throw new ApiError('Processor did not accept the job.', 502, 'processor_unavailable')
   } catch (error: unknown) {
-    await dbRequest(env, `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.processing`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({ status: 'queued' }),
-    })
+    if (deliveryUncertain) {
+      console.warn('Processor delivery outcome uncertain; retained active claim', jobId, attempt)
+      return
+    }
+    // A response can be lost after acceptance. Only reset our exact claim;
+    // any completed callback wins and a stale callback never corrupts a newer attempt.
+    const released = asRows(await dbRequest(env,
+      `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}&status=eq.processing&attempts=eq.${attempt}`, {
+        method: 'PATCH', headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ status: 'queued' }),
+      }))
+    if (released.length === 0) return
+    if (attempt >= maxDispatchAttempts) {
+      await finishJob(env, job, attempt, 'failed', undefined, 'delivery_exhausted')
+      return
+    }
     throw error
   }
 }
@@ -888,108 +1194,97 @@ async function completeProcessorJob(request: Request, env: Env, jobId: string): 
   const body = await request.text()
   const received = request.headers.get('X-Loop-Processor-Signature') ?? ''
   const expected = await hmacHex(secret, body)
-  if (!constantTimeEqual(received.toLowerCase(), expected)) {
-    throw new ApiError('Processor signature is invalid.', 401, 'invalid_processor_signature')
-  }
+  if (!constantTimeEqual(received.toLowerCase(), expected)) throw new ApiError('Processor signature is invalid.', 401, 'invalid_processor_signature')
   if (!uuid(jobId)) throw new ApiError('Processing job not found.', 404, 'not_found')
   let decoded: unknown
-  try {
-    decoded = JSON.parse(body) as unknown
-  } catch {
-    throw new ApiError('Processor response is invalid.')
-  }
+  try { decoded = JSON.parse(body) } catch { throw new ApiError('Processor response is invalid.') }
   const payload = asRecord(decoded)
-  const jobRows = asRows(await dbRequest(
-    env,
-    `video_processing_jobs?select=id,video_id,upload_id,status&id=eq.${encodeURIComponent(jobId)}&limit=1`,
-  ))
-  const job = jobRows[0]
-  if (!job || typeof job.video_id !== 'string' || typeof job.upload_id !== 'string') {
-    throw new ApiError('Processing job not found.', 404, 'not_found')
+  const rows = asRows(await dbRequest(env,
+    `video_processing_jobs?select=id,video_id,upload_id,status,attempts,error_code&id=eq.${encodeURIComponent(jobId)}&limit=1`))
+  const job = rows[0]
+  if (!job || typeof job.video_id !== 'string' || typeof job.upload_id !== 'string' || typeof job.attempts !== 'number') throw new ApiError('Processing job not found.', 404, 'not_found')
+  if (payload.videoId !== job.video_id || payload.jobId !== jobId) throw new ApiError('Processor job identity does not match.', 400, 'job_identity_mismatch')
+  if (job.status === 'ready' || (job.status === 'failed' && job.error_code !== 'delivery_exhausted')) {
+    return jsonResponse(request, env, 200, { accepted: true, ignored: true })
   }
-  const video = await loadVideo(env, job.video_id)
-  const upload = await loadUpload(env, job.upload_id)
-  if (payload.videoId !== video.id || payload.jobId !== jobId) {
-    throw new ApiError('Processor job identity does not match.', 400, 'job_identity_mismatch')
+  // New processing callbacks must identify their exact dispatch. Drain the
+  // old processor before switching the Worker; a legacy completion can be
+  // recovered using its retained source, never published under a newer claim.
+  const attempt = payload.attempt
+  if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 0) throw new ApiError('Invalid processor attempt.')
+  if (attempt !== job.attempts) {
+    return jsonResponse(request, env, 200, { accepted: true, ignored: true })
   }
-
   if (payload.status === 'failed') {
-    const errorCode = typeof payload.errorCode === 'string' && /^[a-z0-9_-]{1,64}$/i.test(payload.errorCode)
-      ? payload.errorCode
-      : 'processing_failed'
-    await dbRequest(env, `videos?id=eq.${encodeURIComponent(video.id)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({ status: 'failed' }),
-    })
-    await dbRequest(env, `video_uploads?id=eq.${encodeURIComponent(upload.id)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({ status: 'failed', updated_at: new Date().toISOString() }),
-    })
-    await dbRequest(env, `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({ status: 'failed', error_code: errorCode, completed_at: new Date().toISOString() }),
-    })
+    const code = typeof payload.errorCode === 'string' && /^[a-z0-9_-]{1,64}$/i.test(payload.errorCode) ? payload.errorCode : 'processing_failed'
+    await finishJob(env, job, attempt, 'failed', undefined, code)
     return jsonResponse(request, env, 200, { accepted: true })
   }
-
   if (payload.status !== 'ready') throw new ApiError('Processor status is invalid.')
-  const outputPrefix = `processed/${video.creator_id}/${video.id}/`
+  const video = await loadVideo(env, job.video_id)
+  const upload = await loadUpload(env, job.upload_id)
+  const prefix = `processed/${video.creator_id}/${video.id}`
   const hlsKey = requiredString(payload.hlsKey, 'HLS key', 512)
   const posterKey = requiredString(payload.posterKey, 'Poster key', 512)
   const previewKey = payload.previewKey === null ? null : requiredString(payload.previewKey, 'Preview key', 512)
   const durationSeconds = payload.durationSeconds
-  if (
-    !hlsKey.startsWith(outputPrefix) || !hlsKey.endsWith('.m3u8') ||
-    !posterKey.startsWith(outputPrefix) ||
-    (previewKey !== null && (!previewKey.startsWith(outputPrefix) || !previewKey.endsWith('.m3u8'))) ||
-    (video.visibility === 'exclusive' && previewKey === null)
-  ) {
-    throw new ApiError('Processor output paths are invalid.', 400, 'invalid_processor_output')
-  }
-  if (
-    typeof durationSeconds !== 'number' || !Number.isInteger(durationSeconds) ||
-    (video.format === 'short' && (durationSeconds < 30 || durationSeconds > 120)) ||
-    (video.format === 'long' && (durationSeconds < 121 || durationSeconds > 1800))
-  ) {
-    throw new ApiError('Processed video duration is outside the allowed range.', 400, 'invalid_duration')
-  }
-
+  if (hlsKey !== prefix + '/full/master.m3u8' || posterKey !== prefix + '/poster.jpg' ||
+      previewKey !== prefix + '/preview/index.m3u8') throw new ApiError('Processor output paths are invalid.', 400, 'invalid_processor_output')
+  if (typeof durationSeconds !== 'number' || !Number.isSafeInteger(durationSeconds) || durationSeconds < 1 ||
+      durationSeconds > (video.format === 'short' ? 120 : 1800)) throw new ApiError('Processed video duration is outside the allowed range.', 400, 'invalid_duration')
   const bucket = mediaBucket(env)
-  const [hlsObject, posterObject, previewObject] = await Promise.all([
-    bucket.get(hlsKey),
-    bucket.get(posterKey),
-    previewKey ? bucket.get(previewKey) : Promise.resolve(null),
-  ])
-  if (!hlsObject || !posterObject || (previewKey && !previewObject)) {
-    throw new ApiError('Processor output is incomplete.', 400, 'incomplete_processor_output')
+  const objects = await Promise.all([bucket.head(hlsKey), bucket.head(posterKey), bucket.head(previewKey)])
+  if (objects.some(object => !object || object.size < 1)) throw new ApiError('Processor output is incomplete.', 400, 'incomplete_processor_output')
+  const result = await finishJob(env, job, attempt, 'ready', {
+    hlsKey, posterKey, previewKey, durationSeconds, previewSeconds: Math.min(video.preview_seconds, durationSeconds),
+  })
+  if (result === 'ready') {
+    // Only delete the source after the atomic database publication committed.
+    try { await bucket.delete(upload.source_key) } catch { console.warn('Published source cleanup pending', jobId) }
   }
-
-  await dbRequest(env, `videos?id=eq.${encodeURIComponent(video.id)}`, {
-    method: 'PATCH',
-    headers: { Prefer: 'return=minimal' },
-    body: JSON.stringify({
-      hls_key: hlsKey,
-      poster_key: posterKey,
-      preview_key: previewKey,
-      duration_seconds: durationSeconds,
-      status: 'ready',
-    }),
-  })
-  await dbRequest(env, `video_uploads?id=eq.${encodeURIComponent(upload.id)}`, {
-    method: 'PATCH',
-    headers: { Prefer: 'return=minimal' },
-    body: JSON.stringify({ status: 'ready', updated_at: new Date().toISOString() }),
-  })
-  await dbRequest(env, `video_processing_jobs?id=eq.${encodeURIComponent(jobId)}`, {
-    method: 'PATCH',
-    headers: { Prefer: 'return=minimal' },
-    body: JSON.stringify({ status: 'ready', completed_at: new Date().toISOString(), error_code: null }),
-  })
-  await bucket.delete(upload.source_key)
   return jsonResponse(request, env, 200, { accepted: true })
+}
+
+// Recovery runs only when actual stale queued work exists: no keepalive pings,
+// no unconditional Render requests, no rewriting ready or failed videos.
+async function recoverQueuedJobs(env: Env): Promise<void> {
+  if (!env.VIDEO_JOBS) return
+  const cutoff = encodeURIComponent(new Date(Date.now() - 15 * 60 * 1000).toISOString())
+  const rows = asRows(await dbRequest(env,
+    `video_processing_jobs?select=id,video_id,upload_id,attempts&status=eq.queued&created_at=lt.${cutoff}&or=(started_at.is.null,started_at.lt.${cutoff})&order=created_at.asc&limit=10`))
+  for (const job of rows) {
+    if (typeof job.id !== 'string' || typeof job.video_id !== 'string' || typeof job.upload_id !== 'string' ||
+        typeof job.attempts !== 'number' || ![job.id, job.video_id, job.upload_id].every(uuid)) continue
+    if (job.attempts >= maxDispatchAttempts) {
+      await finishJob(env, job, job.attempts, 'failed', undefined, 'delivery_exhausted')
+    } else {
+      await env.VIDEO_JOBS.send({ jobId: job.id, videoId: job.video_id, uploadId: job.upload_id })
+    }
+  }
+  // An accepted job can be interrupted by a Render restart or a lost callback.
+  // Reconcile only stale claims, and only when the processor positively reports
+  // no active job. In-flight work retains its attempt and cannot be overwritten.
+  const stale = asRows(await dbRequest(env,
+    `video_processing_jobs?select=id,video_id,upload_id,attempts,started_at&status=eq.processing&started_at=lt.${cutoff}&order=started_at.asc&limit=1`))
+  const job = stale[0]
+  if (!job || typeof job.id !== 'string' || typeof job.video_id !== 'string' ||
+      typeof job.upload_id !== 'string' || typeof job.attempts !== 'number' || typeof job.started_at !== 'string') return
+  const video = await loadVideo(env, job.video_id)
+  const upload = await loadUpload(env, job.upload_id)
+  if (video.status !== 'processing' || upload.status !== 'processing') return
+  const source = await mediaBucket(env).head(upload.source_key)
+  if (!source || source.size !== upload.total_bytes) return // preserve for operator review
+  if (await processorHealth(requiredEnv(env.FFMPEG_PROCESSOR_URL, 'FFMPEG_PROCESSOR_URL')) !== 'idle') return
+  if (job.attempts >= maxDispatchAttempts) {
+    await finishJob(env, job, job.attempts, 'failed', undefined, 'delivery_exhausted')
+    return
+  }
+  const released = asRows(await dbRequest(env,
+    `video_processing_jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.processing&attempts=eq.${job.attempts}&started_at=eq.${encodeURIComponent(job.started_at)}`, {
+      method: 'PATCH', headers: { Prefer: 'return=representation' }, body: JSON.stringify({ status: 'queued' }),
+    }))
+  if (released.length === 1) await env.VIDEO_JOBS.send({ jobId: job.id, videoId: job.video_id, uploadId: job.upload_id })
+
 }
 
 type PurchaseOrder = {
@@ -1236,7 +1531,7 @@ function requiredMethods(request: Request, ...methods: string[]) {
   }
 }
 
-async function routeRequest(request: Request, env: Env): Promise<Response> {
+async function routeRequest(request: Request, env: Env, ctx: WorkerContext): Promise<Response> {
   const url = new URL(request.url)
   const path = url.pathname
 
@@ -1254,12 +1549,18 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   const playbackMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/playback$/i)
   if (playbackMatch) {
     requiredMethods(request, 'GET')
-    return getPlayback(request, env, playbackMatch[1])
+    return getPlayback(request, env, playbackMatch[1], ctx)
   }
+  const previewMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/preview$/i)
+  if (previewMatch) {
+    requiredMethods(request, 'PUT')
+    return updatePreview(request, env, previewMatch[1])
+  }
+
   const posterMatch = path.match(/^\/v1\/videos\/([0-9a-f-]+)\/poster$/i)
   if (posterMatch) {
-    requiredMethods(request, 'GET')
-    return getPoster(request, env, posterMatch[1])
+    requiredMethods(request, 'GET', 'PUT')
+    return request.method === 'PUT' ? updatePoster(request, env, posterMatch[1]) : getPoster(request, env, posterMatch[1])
   }
 
   const mediaMatch = path.match(/^\/v1\/media\/([0-9a-f-]+)\/(full|preview)\/(.+)$/i)
@@ -1320,7 +1621,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   throw new ApiError('Endpoint not found.', 404, 'not_found')
 }
 
-async function handleFetch(request: Request, env: Env): Promise<Response> {
+async function handleFetch(request: Request, env: Env, ctx: WorkerContext): Promise<Response> {
   const origin = request.headers.get('Origin')
   if (origin && !allowedOrigins(env).has(origin)) {
     return jsonResponse(request, env, 403, { error: 'Origin is not allowed.', code: 'origin_not_allowed' })
@@ -1329,7 +1630,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 204, headers: headersForCors(request, env) })
   }
   try {
-    return await routeRequest(request, env)
+    return await routeRequest(request, env, ctx)
   } catch (error: unknown) {
     if (error instanceof ApiError) {
       return jsonResponse(request, env, error.status, { error: error.message, code: error.code })
@@ -1346,7 +1647,7 @@ async function handleQueue(batch: QueueBatch, env: Env): Promise<void> {
       message.ack()
     } catch (error: unknown) {
       console.error('Video queue delivery failed', error instanceof Error ? error.name : 'unknown')
-      message.retry({ delaySeconds: 30 })
+      message.retry({ delaySeconds: retryDelay(message.attempts ?? 1) })
     }
   }
 }
@@ -1354,4 +1655,6 @@ async function handleQueue(batch: QueueBatch, env: Env): Promise<void> {
 export default {
   fetch: handleFetch,
   queue: handleQueue,
+  async scheduled(_controller: unknown, env: Env): Promise<void> { await recoverQueuedJobs(env) },
 }
+
