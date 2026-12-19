@@ -17,9 +17,9 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
   const video={id:videoId,creator_id:owner,status:'processing',visibility:'public',hls_key:null,preview_key:null,poster_key:null,source_key:source,format:'short',duration_seconds:36,preview_seconds:15,price_minor:null}
   const upload={id:uploadId,video_id:videoId,user_id:owner,source_key:source,multipart_upload_id:'fixture',total_bytes:20,status:'uploading',expires_at:'2099-01-01T00:00:00Z'}
   const created=[], parts=[], deletes=[], queued=[], published=[], posts=[]
-  let health='idle', delivery='accepted', stored=true
+  let health='idle', delivery='accepted', stored=true, recoveryQuery=''
   const env={SUPABASE_URL:'https://db.test',SUPABASE_ANON_KEY:'fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture',PLAYBACK_TOKEN_SECRET:'fixture-signing-key-32-characters-only',PROCESSOR_SHARED_SECRET:secret,FFMPEG_PROCESSOR_URL:'https://processor.test/process',API_ORIGIN:'https://api.test',
-    RATE_LIMITER:{limit:async()=>({success:true})},VIDEO_JOBS:{send:async x=>queued.push(x)},
+    RATE_LIMITER:{limit:async()=>({success:true})},VIDEO_JOBS:{send:async (x,options)=>queued.push(options ? {message:x,options} : x)},
     MEDIA:{head:async key=>key===source?(stored?{size:upload.total_bytes}:null):{size:100},createMultipartUpload:async()=>({uploadId:'fixture',abort:async()=>{}}),resumeMultipartUpload:()=>({uploadPart:async(n,buf)=>{parts.push([n,buf.byteLength]);return {partNumber:n,etag:'x',size:buf.byteLength}}}),delete:async key=>deletes.push(key)}}
   t.mock.method(globalThis,'fetch',async(url,init={})=>{
     const u=new URL(url),p=u.pathname
@@ -48,6 +48,7 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
       }
       if(u.searchParams.has('status')){
         const target=u.searchParams.get('status')
+        if(target==='eq.queued') recoveryQuery=u.searchParams.get('and')??''
         return Response.json(target==='eq.'+job.status?[job]:[])
       }
       return Response.json([job])
@@ -69,7 +70,14 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
   assert.deepEqual(parts,[[1,20]])
   upload.status='processing'
   async function consume(attempts=1){const out=[];await worker.queue({messages:[{body:{jobId,videoId,uploadId},attempts,ack:()=>out.push('ack'),retry:x=>out.push(x.delaySeconds)}]},env);return out}
-  health='busy'; assert.deepEqual(await consume(3),[120]);assert.equal(job.attempts,0);assert.equal(posts.length,0)
+  health='busy'; assert.deepEqual(await consume(3),[60]);assert.equal(job.attempts,0);assert.equal(posts.length,0)
+  assert.deepEqual(await consume(10),['ack'])
+  assert.deepEqual(queued,[{message:{jobId,videoId,uploadId},options:{delaySeconds:60}}])
+  assert.equal(job.attempts,0);assert.equal(posts.length,0);assert.ok(job.queue_heartbeat_at)
+  queued.length=0
+  const send=env.VIDEO_JOBS.send;env.VIDEO_JOBS.send=async()=>{throw new Error('queue unavailable')}
+  assert.deepEqual(await consume(10),[60]);assert.equal(job.attempts,0)
+  env.VIDEO_JOBS.send=send
   health='unavailable';assert.deepEqual(await consume(),[30]);assert.equal(job.status,'queued');assert.equal(job.attempts,1)
   health='idle';delivery='lost';assert.deepEqual(await consume(2),['ack']);assert.equal(job.status,'processing');assert.equal(job.attempts,2)
   assert.deepEqual(await consume(3),['ack']);assert.equal(posts.length,1)
@@ -84,5 +92,5 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
   job.status='queued';job.attempts=9;upload.status='processing';video.status='processing';health='unavailable'
   assert.deepEqual(await consume(10),['ack']);assert.equal(job.status,'failed');assert.equal(job.error_code,'delivery_exhausted');assert.equal(deletes.length,1)
   job.status='queued';job.attempts=6;upload.status='processing';video.status='processing';health='idle'
-  await worker.scheduled({},env);assert.deepEqual(queued,[{jobId,videoId,uploadId}]);assert.equal(job.status,'queued')
+  await worker.scheduled({},env);assert.deepEqual(queued,[{jobId,videoId,uploadId}]);assert.equal(job.status,'queued');assert.match(recoveryQuery,/queue_heartbeat_at/)
 })
