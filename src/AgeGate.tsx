@@ -36,6 +36,7 @@ export default function AgeGate() {
           }}>I am 18 or older</button>
           <button className="button" type="button" onClick={() => setDeclined(true)}>I am under 18</button>
         </>}
+        <a href="/report">Report a safety concern</a>
         {declined && <button className="button" type="button" onClick={() => window.location.replace('about:blank')}>Leave Loop</button>}
       </section>
     </main>

@@ -1,3 +1,4 @@
+import { moderationRoute } from './moderation.ts'
 import {
   ApiError,
   allowedOrigins,
@@ -408,7 +409,7 @@ async function getMediaAsset(
   const contentType = contentTypeForAsset(key)
   const headers = headersForCors(request, env)
   headers.set('Content-Type', contentType)
-  headers.set('Cache-Control', claims.mode === 'preview' && video.visibility === 'public' ? 'public, max-age=60' : 'private, no-store')
+  headers.set('Cache-Control', 'private, no-store')
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
   if (contentType.includes('mpegurl')) {
     const text = await new Response(object.body).text()
@@ -427,7 +428,7 @@ async function getPoster(request: Request, env: Env, videoId: string): Promise<R
   const headers = headersForCors(request, env)
   headers.set('Content-Type', contentTypeForAsset(video.poster_key))
   headers.set('X-Content-Type-Options', 'nosniff')
-  headers.set('Cache-Control', 'public, max-age=300')
+  headers.set('Cache-Control', 'private, no-store')
   return new Response(object.body, { status: 200, headers })
 }
 
@@ -622,12 +623,12 @@ async function updatePreview(request: Request, env: Env, videoId: string): Promi
   const key = prefix + '/index.m3u8'
   try {
     for (const segment of decoded.segments) {
-      await bucket.put(prefix + '/' + segment.name, segment.buffer, { httpMetadata: { contentType: 'video/mp2t', cacheControl: 'private, max-age=60' } })
+      await bucket.put(prefix + '/' + segment.name, segment.buffer, { httpMetadata: { contentType: 'video/mp2t', cacheControl: 'private, no-store' } })
     }
     const playlist = new TextEncoder().encode(decoded.playlist)
     const playlistBuffer = new ArrayBuffer(playlist.byteLength)
     new Uint8Array(playlistBuffer).set(playlist)
-    await bucket.put(key, playlistBuffer, { httpMetadata: { contentType: 'application/vnd.apple.mpegurl', cacheControl: 'private, max-age=60' } })
+    await bucket.put(key, playlistBuffer, { httpMetadata: { contentType: 'application/vnd.apple.mpegurl', cacheControl: 'private, no-store' } })
   } catch (error) {
     await removeCustomPreview(env, prefix)
     throw error
@@ -694,7 +695,7 @@ async function createStory(request: Request, env: Env): Promise<Response> {
   const imageBuffer = new ArrayBuffer(bytes.byteLength)
   new Uint8Array(imageBuffer).set(bytes)
   await mediaBucket(env).put(mediaKey, imageBuffer, {
-    httpMetadata: { contentType, cacheControl: 'private, max-age=60' },
+    httpMetadata: { contentType, cacheControl: 'private, no-store' },
   })
   try {
     await dbRequest(env, 'stories', {
@@ -722,7 +723,7 @@ async function getStoryMedia(request: Request, env: Env, storyId: string): Promi
   if (!uuid(storyId)) throw new ApiError('Story not found.', 404, 'not_found')
   const rows = asRows(await dbRequest(
     env,
-    `stories?select=id,media_key,media_type,expires_at&id=eq.${encodeURIComponent(storyId)}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&limit=1`,
+    `stories?select=id,media_key,media_type,expires_at&moderation_state=eq.visible&id=eq.${encodeURIComponent(storyId)}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&limit=1`,
   ))
   const story = rows[0]
   if (!story || typeof story.media_key !== 'string') throw new ApiError('Story not found or expired.', 404, 'not_found')
@@ -730,7 +731,7 @@ async function getStoryMedia(request: Request, env: Env, storyId: string): Promi
   if (!object?.body) throw new ApiError('Story media not found.', 404, 'not_found')
   const headers = headersForCors(request, env)
   headers.set('Content-Type', contentTypeForAsset(story.media_key))
-  headers.set('Cache-Control', 'private, max-age=60')
+  headers.set('Cache-Control', 'private, no-store')
   return new Response(object.body, { status: 200, headers })
 }
 
@@ -745,6 +746,7 @@ async function deleteStory(request: Request, env: Env, storyId: string): Promise
   ))
   const story = rows[0]
   if (!story) throw new ApiError('Story not found.', 404, 'not_found')
+  await requireUnreportedPost(env, 'story', storyId)
   const key = typeof story.media_key === 'string' ? story.media_key : null
   await dbRequest(env, `stories?id=eq.${encodeURIComponent(storyId)}&creator_id=eq.${encodeURIComponent(user.id)}`, {
     method: 'DELETE',
@@ -1053,7 +1055,13 @@ async function completeVideoUpload(request: Request, env: Env, uploadId: string)
   return jsonResponse(request, env, 202, { videoId: upload.video_id, status: 'processing' })
 }
 
+async function requireUnreportedPost(env: Env, kind: 'video' | 'story', id: string): Promise<void> {
+  const rows = asRows(await dbRequest(env, `moderation_cases?select=id&target_kind=eq.${kind}&target_id=eq.${encodeURIComponent(id)}&status=eq.open&limit=1`))
+  if (rows.length) throw new ApiError('This post has an open report. Contact support to request removal.', 409, 'post_protected')
+}
+
 async function reserveVideoRemoval(env: Env, videoId: string, creatorId: string, uploadId: string | null = null): Promise<void> {
+  await requireUnreportedPost(env, 'video', videoId)
   const result = await dbRequest(env, 'rpc/reserve_video_removal', {
     method: 'POST', body: JSON.stringify({ p_video_id: videoId, p_creator_id: creatorId, p_upload_id: uploadId }),
   })
@@ -1613,6 +1621,8 @@ function requiredMethods(request: Request, ...methods: string[]) {
 async function routeRequest(request: Request, env: Env, ctx: WorkerContext): Promise<Response> {
   const url = new URL(request.url)
   const path = url.pathname
+  const moderation = await moderationRoute(request, env)
+  if (moderation) return moderation
 
   if (path === '/v1/webhooks/razorpay') {
     requiredMethods(request, 'POST')

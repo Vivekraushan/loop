@@ -1,0 +1,21 @@
+.mod-page{max-width:900px;margin:0 auto;padding:24px 16px 64px;color:var(--text,#26261f);overflow-wrap:anywhere}
+.mod-page header,.mod-row,.mod-nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.mod-brand{font-size:32px;font-weight:800;letter-spacing:-2px;color:inherit;text-decoration:none}
+.mod-page h1{font-size:clamp(28px,5vw,40px);margin:24px 0}
+.mod-card{border:1px solid #d9d9d2;border-radius:14px;padding:18px;margin:16px 0;background:var(--surface,#fff);display:grid;gap:12px}
+.mod-page h2,.mod-card p,.mod-card dl{margin:0}
+.mod-page label{display:grid;gap:6px;font-weight:600}
+.mod-page input,.mod-page select,.mod-page textarea{width:100%;box-sizing:border-box;border:1px solid #aaa99e;border-radius:8px;padding:10px;font:inherit;background:var(--surface,#fff);color:inherit}
+.mod-page textarea{min-height:86px;resize:vertical}
+.mod-page .mod-check{display:flex;align-items:flex-start;gap:8px;font-weight:400}
+.mod-check input{width:auto}
+.mod-page button{border:1px solid #383831;border-radius:8px;padding:10px 14px;background:#303029;color:#fff;font:inherit;cursor:pointer}
+.mod-page button[aria-pressed=false]{background:transparent;color:inherit;border-color:#aaa99e}
+.mod-page button:disabled{opacity:.5;cursor:default}
+.mod-page .mod-nav{justify-content:flex-start;margin:8px 0}
+.mod-card dt{font-weight:600;text-transform:capitalize}
+.mod-card dd{margin:0 0 8px;white-space:pre-wrap}
+.mod-alert{background:#fff0d8;color:#714800;padding:10px;border-radius:8px}
+.mod-error{color:#a02626;font-weight:600}
+.mod-muted{color:#696960;font-size:.9rem}
+.mod-action{border:2px solid #aa8546}
