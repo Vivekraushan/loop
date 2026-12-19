@@ -6,11 +6,13 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
+import { inspectProbe, renditionSize, renditionLadder, VideoInspectionError, MAX_VIDEO_BYTES } from './video-policy.js'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 
 type VideoJob = {
   jobId: string
+  attempt?: number
   videoId: string
   uploadId: string
   sourceKey: string
@@ -51,8 +53,8 @@ const s3 = new S3Client({
 })
 
 const port = Number(process.env.PORT ?? 8080)
-const concurrencyLimit = Math.max(1, Number(process.env.MAX_CONCURRENT_JOBS ?? 1))
-const activeJobs = new Set<string>()
+const concurrencyLimit = 1
+const activeJobs = new Map<string, number | undefined>()
 
 function hmac(value: string): string {
   return createHmac('sha256', processorSecret).update(value).digest('hex')
@@ -79,6 +81,7 @@ function parseJob(value: unknown): VideoJob {
   const metadata = metadataValue as Record<string, unknown>
   if (
     !isUuid(row.jobId) ||
+    (row.attempt !== undefined && (typeof row.attempt !== 'number' || !Number.isSafeInteger(row.attempt) || row.attempt < 1)) ||
     !isUuid(row.videoId) ||
     !isUuid(row.uploadId) ||
     typeof row.sourceKey !== 'string' ||
@@ -87,6 +90,8 @@ function parseJob(value: unknown): VideoJob {
     (metadata.format !== 'short' && metadata.format !== 'long') ||
     typeof metadata.durationSeconds !== 'number' ||
     typeof metadata.previewSeconds !== 'number' ||
+    !Number.isSafeInteger(metadata.durationSeconds) || metadata.durationSeconds < 1 || metadata.durationSeconds > (metadata.format === 'short' ? 120 : 1800) ||
+    !Number.isSafeInteger(metadata.previewSeconds) || metadata.previewSeconds < 1 || metadata.previewSeconds > Math.min(metadata.durationSeconds, 120) ||
     (metadata.visibility !== 'public' && metadata.visibility !== 'exclusive')
   ) {
     throw new Error('Invalid job fields')
@@ -112,6 +117,7 @@ function parseJob(value: unknown): VideoJob {
   }
   return {
     jobId: row.jobId,
+    attempt: typeof row.attempt === 'number' ? row.attempt : undefined,
     videoId: row.videoId,
     uploadId: row.uploadId,
     sourceKey: row.sourceKey,
@@ -181,48 +187,20 @@ function runCommand(command: string, args: string[], timeoutMs: number): Promise
 }
 
 async function inspectVideo(sourcePath: string, format: VideoJob['metadata']['format']): Promise<ProbeResult> {
-  const stdout = await runCommand('ffprobe', [
-    '-v', 'error',
-    '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate',
-    '-of', 'json',
-    sourcePath,
-  ], 30_000)
-  let parsed: unknown
+  let stdout: string
   try {
-    parsed = JSON.parse(stdout) as unknown
-  } catch {
-    throw new Error('Invalid ffprobe output')
+    stdout = await runCommand('ffprobe', [
+      '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height:stream_disposition=attached_pic',
+      '-of', 'json', sourcePath,
+    ], 30_000)
+  } catch (error: unknown) {
+    const reason = error instanceof Error && 'code' in error && error.code === 'ENOENT' ? 'ffprobe_unavailable'
+      : error instanceof Error && error.message === 'ffprobe timed out' ? 'video_probe_timeout' : 'video_probe_failed'
+    throw new VideoInspectionError(reason)
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid video metadata')
-  const probe = parsed as { format?: { duration?: string }; streams?: Array<Record<string, unknown>> }
-  const videoStream = probe.streams?.find((stream) => stream.codec_type === 'video')
-  if (!videoStream || typeof videoStream.width !== 'number' || typeof videoStream.height !== 'number') {
-    throw new Error('No supported video stream')
-  }
-  if (videoStream.width > 7680 || videoStream.height > 7680 || videoStream.width * videoStream.height > 50_000_000) {
-    throw new Error('Video dimensions exceed the processing limit')
-  }
-  const exactDuration = Number(probe.format?.duration)
-  const validDuration = format === 'short'
-    ? exactDuration >= 30 && exactDuration <= 120
-    : exactDuration >= 121 && exactDuration <= 1800
-  if (!Number.isFinite(exactDuration) || !validDuration) throw new Error('Video duration is outside the selected format range')
-  if (Math.min(videoStream.width, videoStream.height) < 360) {
-    throw new Error('Video resolution must be at least 360p.')
-  }
-  return {
-    durationSeconds: Math.round(exactDuration),
-    width: videoStream.width,
-    height: videoStream.height,
-  }
-}
-
-function renditionSize(sourceWidth: number, sourceHeight: number, resolution: number): { width: number; height: number } {
-  const scale = Math.min(1, resolution / Math.min(sourceWidth, sourceHeight))
-  return {
-    width: Math.max(2, Math.floor(sourceWidth * scale / 2) * 2),
-    height: Math.max(2, Math.floor(sourceHeight * scale / 2) * 2),
-  }
+  let parsed: unknown
+  try { parsed = JSON.parse(stdout) } catch { throw new VideoInspectionError('invalid_probe_metadata') }
+  return inspectProbe(parsed, format)
 }
 
 function transcodeArguments(
@@ -237,7 +215,7 @@ function transcodeArguments(
     '-hide_banner', '-nostdin', '-y',
     ...(duration === undefined ? [] : ['-t', String(duration)]),
     '-i', sourcePath,
-    '-map', '0:v:0',
+    '-map', '0:V:0',
     '-map', '0:a:0?',
     '-sn', '-dn',
     '-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`,
@@ -374,7 +352,7 @@ async function postCallback(url: string, body: string): Promise<void> {
 }
 
 async function reportFailure(job: VideoJob, code: string): Promise<void> {
-  const body = JSON.stringify({ jobId: job.jobId, videoId: job.videoId, status: 'failed', errorCode: code })
+  const body = JSON.stringify({ jobId: job.jobId, attempt: job.attempt, videoId: job.videoId, status: 'failed', errorCode: code })
   await postCallback(job.callbackUrl, body)
 }
 
@@ -387,24 +365,27 @@ async function processJob(job: VideoJob): Promise<void> {
     stage = 'download-source'
     const response = await s3.send(new GetObjectCommand({ Bucket: bucketName, Key: job.sourceKey }))
     if (!response.Body || !('pipe' in response.Body)) throw new Error('Source object is not a readable stream')
-    if (typeof response.ContentLength === 'number' && response.ContentLength > 2 * 1024 * 1024 * 1024) {
-      throw new Error('Source object exceeds the upload limit')
+    if (typeof response.ContentLength === 'number' && response.ContentLength > MAX_VIDEO_BYTES) {
+      ;(response.Body as Readable).destroy()
+      throw new VideoInspectionError('source_too_large')
     }
-    await pipeline(response.Body as Readable, createWriteStream(sourcePath))
+    // Object metadata can be absent; enforce the actual byte stream as well.
+    let downloaded = 0
+    const bounded = new Transform({ transform(chunk, _encoding, callback) {
+      downloaded += chunk.length
+      if (downloaded > MAX_VIDEO_BYTES) callback(new VideoInspectionError('source_too_large'))
+      else callback(null, chunk)
+    } })
+    await pipeline(response.Body as Readable, bounded, createWriteStream(sourcePath))
     const sourceStats = await stat(sourcePath)
-    if (sourceStats.size < 1 || sourceStats.size > 2 * 1024 * 1024 * 1024) throw new Error('Invalid source object size')
+    if (sourceStats.size < 1 || sourceStats.size > MAX_VIDEO_BYTES) throw new VideoInspectionError('invalid_source_size')
 
     stage = 'inspect-video'
     const { durationSeconds, width, height } = await inspectVideo(sourcePath, job.metadata.format)
     const fullDirectory = join(temporaryDirectory, 'full')
     const previewDirectory = join(temporaryDirectory, 'preview')
     await Promise.all([mkdir(fullDirectory), mkdir(previewDirectory)])
-    const ladders = [
-      { resolution: 360, bitrateKbps: 800 },
-      { resolution: 480, bitrateKbps: 1400 },
-      { resolution: 720, bitrateKbps: 2800 },
-      { resolution: 1080, bitrateKbps: 5000 },
-    ].filter((rendition) => Math.min(width, height) >= rendition.resolution)
+    const ladders = renditionLadder(width, height)
     stage = 'encode-hls'
     const outputs = []
     for (const rendition of ladders) {
@@ -439,7 +420,7 @@ async function processJob(job: VideoJob): Promise<void> {
       '-hide_banner', '-nostdin', '-y',
       '-ss', String(posterTimestamp),
       '-i', sourcePath,
-      '-frames:v', '1',
+      '-map', '0:V:0', '-frames:v', '1',
       '-vf', "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
       '-q:v', '3',
       posterPath,
@@ -462,6 +443,7 @@ async function processJob(job: VideoJob): Promise<void> {
     ])
     const completion = JSON.stringify({
       jobId: job.jobId,
+      attempt: job.attempt,
       videoId: job.videoId,
       status: 'ready',
       hlsKey: `${fullKey}/master.m3u8`,
@@ -474,12 +456,15 @@ async function processJob(job: VideoJob): Promise<void> {
   } catch (error: unknown) {
     const details = error as { name?: unknown; code?: unknown; $metadata?: { httpStatusCode?: number } } | null
     const safeCode = (value: unknown) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : 'unknown'
+    const reason = error instanceof VideoInspectionError ? error.reason : stage === 'inspect-video' ? 'video_inspection_failed' : 'transcode_failed'
     console.error('Video transcode failed', job.jobId, `stage=${stage}`, {
-      name: safeCode(details?.name), code: safeCode(details?.code),
+      name: safeCode(details?.name), code: safeCode(details?.code), reason,
       httpStatus: details?.$metadata?.httpStatusCode,
     })
     try {
-      await reportFailure(job, 'transcode_failed')
+      // A lost completion response is not a failed encode. A later failure
+      // callback must never overwrite a successful publish.
+      if (stage !== 'report-completion') await reportFailure(job, reason)
     } catch {
       console.error('Could not report video transcode failure', job.jobId)
     }
@@ -504,11 +489,6 @@ const server = createServer(async (request, response) => {
     respond(response, 404, { error: 'Not found.' })
     return
   }
-  if (activeJobs.size >= concurrencyLimit) {
-    respond(response, 503, { error: 'Processor is busy.' })
-    return
-  }
-
   let rawBody: string
   try {
     rawBody = await readRequestBody(request, 32 * 1024)
@@ -530,11 +510,15 @@ const server = createServer(async (request, response) => {
     respond(response, 400, { error: 'Invalid processing job.' })
     return
   }
-  if (activeJobs.has(job.jobId)) {
+  if (activeJobs.has(job.jobId) && activeJobs.get(job.jobId) === job.attempt) {
     respond(response, 202, { accepted: true, duplicate: true })
     return
   }
-  activeJobs.add(job.jobId)
+  if (activeJobs.size >= concurrencyLimit) {
+    respond(response, 503, { error: 'Processor is busy.' })
+    return
+  }
+  activeJobs.set(job.jobId, job.attempt)
   respond(response, 202, { accepted: true })
   void processJob(job)
 })
@@ -546,3 +530,4 @@ server.listen(port, '0.0.0.0', () => {
     console.log(check.error || check.status !== 0 ? `STARTUP CHECK FAILED: ${tool}` : `${tool} OK`)
   }
 })
+

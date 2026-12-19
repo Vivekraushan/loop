@@ -1760,16 +1760,23 @@ function App() {
 
   function handleVideoFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0] ?? null
-    setSelectedUploadFile(file)
+    setSelectedUploadFile(file && file.size <= 500 * 1024 * 1024 ? file : null)
     setUploadDuration(0)
     setUploadMessage('')
     if (!file) return
+    if (file.size > 500 * 1024 * 1024) {
+      event.target.value = ''
+      setUploadMessage('Video must be no larger than 500 MB (500 MiB).')
+      setUploadMessageError(true)
+      return
+    }
     const url = URL.createObjectURL(file)
     const probe = document.createElement('video')
     probe.preload = 'metadata'
     probe.onloadedmetadata = () => {
-      const duration = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 0
+      const duration = Number.isFinite(probe.duration) && probe.duration >= 1 ? Math.ceil(probe.duration) : 0
       setUploadDuration(duration)
+      if (duration > 0) setUploadPreviewSeconds(previous => String(Math.min(Math.max(1, Number(previous) || 15), duration, 120)))
       setUploadFormat(duration > 120 ? 'long' : 'short')
       URL.revokeObjectURL(url)
     }
@@ -1799,7 +1806,8 @@ function App() {
     const file = selectedUploadFile
     const title = uploadTitle.trim()
     const category = uploadCategory.trim()
-    const previewSeconds = Number(uploadPreviewSeconds)
+    const requestedPreviewSeconds = Number(uploadPreviewSeconds)
+    const previewSeconds = Number.isSafeInteger(requestedPreviewSeconds) ? Math.min(requestedPreviewSeconds, uploadDuration) : requestedPreviewSeconds
     const priceRupees = Number(uploadPrice)
     const priceMinor = uploadVisibility === 'exclusive' ? Math.round(priceRupees * 100) : null
     const contentType = file?.type || (
@@ -1813,12 +1821,17 @@ function App() {
       setUploadMessageError(true)
       return
     }
-    if (uploadDuration < 30 || uploadDuration > 1800) {
-      setUploadMessage('Videos must be between 30 seconds and 30 minutes.')
+    if (file.size < 1 || file.size > 500 * 1024 * 1024) {
+      setUploadMessage('Video must be no larger than 500 MB (500 MiB).')
       setUploadMessageError(true)
       return
     }
-    if ((uploadFormat === 'short' && uploadDuration > 120) || (uploadFormat === 'long' && uploadDuration < 121)) {
+    if (uploadDuration < 1 || uploadDuration > 1800) {
+      setUploadMessage('Videos must be between 1 second and 30 minutes.')
+      setUploadMessageError(true)
+      return
+    }
+    if (uploadFormat === 'short' && uploadDuration > 120) {
       setUploadMessage('Choose the format that matches the video duration.')
       setUploadMessageError(true)
       return
@@ -2720,8 +2733,8 @@ function App() {
               <div className="upload-form-row">
                 <label htmlFor="video-format">Format</label>
                 <select id="video-format" value={uploadFormat} onChange={(event) => setUploadFormat(event.target.value as 'short' | 'long')}>
-                  <option value="short">Short · 30–120 sec</option>
-                  <option value="long">Full length · 2–30 min</option>
+                  <option value="short">Short · 1–120 sec</option>
+                  <option value="long">Full length · up to 30 min</option>
                 </select>
               </div>
               <div className="upload-form-row">
@@ -3013,3 +3026,4 @@ function App() {
 }
 
 export default App
+

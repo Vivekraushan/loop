@@ -14,15 +14,20 @@ queue = "loop-video-jobs"
 [[queues.consumers]]
 queue = "loop-video-jobs"
 max_batch_size = 1
-max_retries = 5
+max_retries = 10
+max_concurrency = 1
 
 [[ratelimits]]
 name = "RATE_LIMITER"
 namespace_id = "2612161603"
 simple = { limit = 240, period = 60 }
 
+[triggers]
+crons = ["*/15 * * * *"]
+
 [vars]
 PAYMENTS_ENABLED = "false"
 
 [observability]
 enabled = true
+
