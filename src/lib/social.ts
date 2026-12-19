@@ -440,3 +440,34 @@ export async function deleteComment(client: SupabaseClient, commentId: string): 
   const { data, error } = await client.from('comments').delete().eq('id', commentId).select('id')
   if (error || !Array.isArray(data) || data.length !== 1) throw new Error('You cannot delete this comment.')
 }
+
+export type CreatorVideoStage = 'uploading' | 'preparing' | 'queued' | 'processing' | 'ready' | 'failed'
+export type CreatorVideoItem = {
+  id: string
+  title: string
+  createdAt: string
+  durationSeconds: number
+  visibility: 'public' | 'exclusive'
+  stage: CreatorVideoStage
+}
+
+export async function loadMyVideos(client: SupabaseClient, before?: { createdAt: string; id: string }): Promise<CreatorVideoItem[]> {
+  const { data, error } = await client.rpc('get_my_videos', {
+    p_limit: 24,
+    p_before_created_at: before?.createdAt ?? null,
+    p_before_id: before?.id ?? null,
+  })
+  if (error || !Array.isArray(data)) throw new Error('Could not load your videos.')
+  return data.map(value => {
+    const row = record(value)
+    const stage = stringField(row, 'stage')
+    const visibility = stringField(row, 'visibility')
+    if (stage !== 'uploading' && stage !== 'preparing' && stage !== 'queued' && stage !== 'processing' && stage !== 'ready' && stage !== 'failed') throw new Error('Invalid video status.')
+    if (visibility !== 'public' && visibility !== 'exclusive') throw new Error('Invalid video visibility.')
+    return {
+      id: stringField(row, 'id'), title: stringField(row, 'title'),
+      createdAt: stringField(row, 'created_at'), durationSeconds: numberField(row, 'duration_seconds') ?? 0,
+      visibility, stage,
+    }
+  })
+}
