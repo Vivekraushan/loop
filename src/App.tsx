@@ -967,6 +967,7 @@ function App() {
   const [myVideosLoading, setMyVideosLoading] = useState(false)
   const [myVideosError, setMyVideosError] = useState('')
   const [myVideosHasMore, setMyVideosHasMore] = useState(false)
+  const [removingVideoId, setRemovingVideoId] = useState('')
   const myVideosRequestRef = useRef(0)
   const [creatorDashboardStatus, setCreatorDashboardStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [creatorDashboardError, setCreatorDashboardError] = useState('')
@@ -1927,6 +1928,34 @@ function App() {
     } finally {
       if (myVideosRequestRef.current === request) setMyVideosLoading(false)
     }
+  }
+
+  async function removeLibraryVideo(item: CreatorVideoItem) {
+    if (!session?.user.id || item.stage === 'processing' || removingVideoId) return
+    if (!window.confirm(`Permanently remove “${item.title}”? Its associated comments and media will be removed. Purchased or reported videos cannot be removed here.`)) return
+    const request = myVideosRequestRef.current
+    const userId = session.user.id
+    setRemovingVideoId(item.id)
+    try {
+      const result = responseRecord(await apiFetch(`/v1/videos/${encodeURIComponent(item.id)}`, { method: 'DELETE' }))
+      if (result.deleted !== true) throw new Error('Removal was not confirmed.')
+      if (sessionUserIdRef.current !== userId) return
+      if (myVideosRequestRef.current === request) setMyVideos(current => current.filter(video => video.id !== item.id))
+      setFeedVideos(current => current.filter(video => video.id !== item.id))
+      setProfileVideos(current => current.filter(video => video.id !== item.id))
+      setProfilePinned(current => current?.id === item.id ? null : current)
+      setPublicCreator(current => current?.pinnedVideoId === item.id ? { ...current, pinnedVideoId: null } : current)
+      setCreatorBadges(current => {
+        const next = new Map(current)
+        const previous = next.get(userId)
+        if (previous?.pinnedVideoId === item.id) next.set(userId, { ...previous, pinnedVideoId: null })
+        return next
+      })
+      setActiveVideo(current => current?.id === item.id ? null : current)
+      setToast('Video removed. Storage cleanup has been queued.')
+    } catch (error: unknown) {
+      if (sessionUserIdRef.current === userId) setToast(error instanceof Error ? error.message : 'Could not remove this video.')
+    } finally { setRemovingVideoId('') }
   }
 
   async function playLibraryVideo(item: CreatorVideoItem) {
@@ -3004,7 +3033,10 @@ function App() {
                     <small>{formatDuration(item.durationSeconds)} · {item.visibility === 'exclusive' ? 'Exclusive' : 'Public'} · {new Date(item.createdAt).toLocaleDateString()}</small>
                     <span className={`my-video-status my-video-status-${item.stage}`}>{({ uploading: 'Uploading', preparing: 'Preparing', queued: 'Waiting in queue', processing: 'Processing', ready: 'Published', failed: 'Failed' })[item.stage]}</span>
                   </div>
-                  {item.stage === 'ready' && <button type="button" className="button" onClick={() => void playLibraryVideo(item)} aria-label={`Play ${item.title}`}><Play size={15} /> View</button>}
+                  <div className="my-video-actions">
+                    {item.stage === 'ready' && <button type="button" className="button" onClick={() => void playLibraryVideo(item)} aria-label={`Play ${item.title}`}><Play size={15} /> View</button>}
+                    <button type="button" className="button" disabled={Boolean(removingVideoId) || item.stage === 'processing'} onClick={() => void removeLibraryVideo(item)} aria-label={`Delete ${item.title}`}><Trash2 size={15} />{removingVideoId === item.id ? 'Removing…' : 'Delete'}</button>
+                  </div>
                 </li>
               ))}
             </ul>
