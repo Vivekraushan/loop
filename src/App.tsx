@@ -123,7 +123,6 @@ type Profile = {
 type AuthStatus = 'loading' | 'ready' | 'error' | 'unconfigured'
 type ProfileStatus = 'idle' | 'loading' | 'ready' | 'missing' | 'error'
 type AuthStep = 'email' | 'otp'
-type ReportCategory = 'spam' | 'harassment' | 'copyright' | 'unsafe' | 'other' | 'nonconsensual' | 'minor_safety' | 'sexual_content'
 
 const sampleHls = '/hls-demo/stream.m3u8'
 
@@ -929,11 +928,6 @@ function App() {
   const [replyingTo, setReplyingTo] = useState<VideoComment | null>(null)
   const [isPostingComment, setIsPostingComment] = useState(false)
   const [deletingCommentId, setDeletingCommentId] = useState('')
-  const [reportingVideo, setReportingVideo] = useState<Video | null>(null)
-  const [reportCategory, setReportCategory] = useState<ReportCategory>('other')
-  const [reportDetails, setReportDetails] = useState('')
-  const [reportError, setReportError] = useState('')
-  const [isSubmittingReport, setIsSubmittingReport] = useState(false)
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [storyUploadOpen, setStoryUploadOpen] = useState(false)
   const [uploadDeclaration, setUploadDeclaration] = useState(false)
@@ -1021,7 +1015,7 @@ function App() {
 
   const signedIn = Boolean(session?.user)
   const isExplore = activeNav === 'Explore'
-  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || reportingVideo || profileEditorOpen || creatorDashboardOpen || myVideosOpen || menuOpen || publicCreatorStatus !== 'idle')
+  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || profileEditorOpen || creatorDashboardOpen || myVideosOpen || menuOpen || publicCreatorStatus !== 'idle')
 
   useEffect(() => {
     if (!activeStory) return
@@ -1328,15 +1322,8 @@ function App() {
   }
 
   function openVideoReport(video: Video) {
-    if (!requireSignIn()) return
-    if (video.isDemo || !supabase) {
-      setToast('Reports are unavailable for preview content.')
-      return
-    }
-    setReportingVideo(video)
-    setReportCategory('other')
-    setReportDetails('')
-    setReportError('')
+    if (video.isDemo) { setToast('Reports are unavailable for preview content.'); return }
+    window.location.assign('/report?kind=video&id=' + encodeURIComponent(video.id))
   }
 
   function setActionPending(key: string, pending: boolean) {
@@ -1666,32 +1653,6 @@ function App() {
     }
   }
 
-  async function handleReportSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!requireSignIn() || !reportingVideo || reportingVideo.isDemo || !session || !supabase) return
-    const details = reportDetails.trim()
-    if (details.length > 1000) {
-      setReportError('Details must be 1,000 characters or fewer.')
-      return
-    }
-    setIsSubmittingReport(true)
-    setReportError('')
-    try {
-      const { error } = await supabase.from('video_reports').insert({
-        video_id: reportingVideo.id,
-        reporter_id: session.user.id,
-        category: reportCategory,
-        details,
-      })
-      if (error) throw new Error(error.message)
-      setReportingVideo(null)
-      setToast('Report submitted.')
-    } catch (error: unknown) {
-      setReportError(error instanceof Error ? error.message : 'Could not submit report.')
-    } finally {
-      setIsSubmittingReport(false)
-    }
-  }
 
   function markVideoPurchased(videoId: string) {
     setPurchasedVideoIds((current) => new Set(current).add(videoId))
@@ -2474,7 +2435,7 @@ function App() {
           {signedIn ? (
             <>
               <button className="icon-button" type="button" aria-label="Messages" onClick={() => setChat({})}><MessageCircle size={19} /></button>
-              <button className="icon-button notification-button" type="button" aria-label="Notifications" onClick={() => handleProtectedAction('Notifications')}>
+              <button className="icon-button notification-button" type="button" aria-label="Notifications" onClick={() => window.location.assign('/notices')}>
                 <Bell size={19} />
                 <span className="notification-dot" />
               </button>
@@ -2562,6 +2523,7 @@ function App() {
             </div>
           </div>
           <div className="sidebar-footer">
+            <a href="/report">Report a post</a>
             {signedIn ? (
               <>
                 <div className="account-summary">
@@ -2888,6 +2850,7 @@ function App() {
           </div>
 
           <div className="rail-footer">
+            <a href="/report">Report a post</a>
             <p>Made for moments that move you.</p>
             <span>About · Community · Privacy · Terms</span>
             <span>© 2026 loop. All rights reserved.</span>
@@ -3328,43 +3291,6 @@ function App() {
         </div>
       )}
 
-      {reportingVideo && (
-        <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && !isSubmittingReport && setReportingVideo(null)}>
-          <section className="auth-modal report-modal" role="dialog" aria-modal="true" aria-labelledby="report-title">
-            <button className="modal-close" type="button" onClick={() => setReportingVideo(null)} aria-label="Close report" disabled={isSubmittingReport}><X size={19} /></button>
-            <span className="auth-kicker">COMMUNITY SAFETY</span>
-            <h2 id="report-title">Report this video.</h2>
-            <p className="auth-description">Tell us why “{reportingVideo.title}” should be reviewed.</p>
-            <form onSubmit={(event) => void handleReportSubmit(event)}>
-              <label htmlFor="report-category">Reason</label>
-              <select id="report-category" value={reportCategory} onChange={(event) => setReportCategory(event.target.value as ReportCategory)}>
-                <option value="spam">Spam</option>
-                <option value="harassment">Harassment</option>
-                <option value="copyright">Copyright</option>
-                <option value="unsafe">Unsafe content</option>
-                <option value="nonconsensual">Non-consensual or unauthorized intimate content</option>
-                <option value="minor_safety">Child safety concern</option>
-                <option value="sexual_content">Sexually explicit content</option>
-                <option value="other">Other</option>
-              </select>
-              <label htmlFor="report-details">Details <span className="optional-label">optional · up to 1,000 characters</span></label>
-              <textarea
-                id="report-details"
-                maxLength={1000}
-                rows={4}
-                value={reportDetails}
-                onChange={(event) => setReportDetails(event.target.value)}
-              />
-              {reportError && <p className="auth-message auth-message-error" role="alert">{reportError}</p>}
-              <button className="button button-dark auth-submit" type="submit" disabled={isSubmittingReport}>
-                {isSubmittingReport ? 'Submitting…' : 'Submit report'} <ArrowRight size={16} />
-              </button>
-              <button className="report-cancel" type="button" onClick={() => setReportingVideo(null)} disabled={isSubmittingReport}>Cancel</button>
-            </form>
-          </section>
-        </div>
-      )}
-
       {activeStory && (
         <div className="overlay story-overlay" onMouseDown={(event) => event.target === event.currentTarget && setActiveStory(null)}>
           <button className="modal-close story-close" type="button" onClick={() => setActiveStory(null)} aria-label="Close story"><X size={21} /></button>
@@ -3392,7 +3318,7 @@ function App() {
                   <Trash2 size={17} /> Delete
                 </button>
               ) : (
-                <button type="button" aria-label="More story actions" onClick={() => handleProtectedAction('Story options')}><MoreHorizontal size={20} /></button>
+                <button type="button" aria-label="Report story" onClick={() => window.location.assign('/report?kind=story&id=' + encodeURIComponent(activeStory.id ?? ''))}>Report</button>
               )}
             </div>
           </div>
