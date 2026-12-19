@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { inspectProbe, renditionSize, renditionLadder, encodePreset, MAX_VIDEO_BYTES } from '../src/video-policy.ts'
+import { inspectProbe, renditionSize, renditionLadder, encodePreset, MAX_VIDEO_BYTES, MAX_INPUT_PIXELS, runCommand, transcodeArguments } from '../src/video-policy.ts'
 const fixture = (duration,width,height) => ({format:{duration:String(duration)},streams:[{codec_type:'video',width,height}]})
 test('video duration and resolution constraints use exact metadata, not the old arbitrary minimums',()=>{
   assert.equal(inspectProbe(fixture(1,160,90),'short').durationSeconds,1)
@@ -52,4 +52,40 @@ test('HD encoder uses the faster preset without changing dimensions or bitrate p
   assert.equal(encodePreset(1080,1920),'superfast')
   assert.deepEqual(renditionLadder(1920,1080).map(x=>x.resolution),[360,480,720,1080])
   assert.equal(renditionLadder(1920,1080).at(-1).bitrateKbps,5000)
+})
+
+test('input cap permits 4K landscape and portrait but rejects 8K and excess pixels', () => {
+  assert.equal(MAX_INPUT_PIXELS, 8294400)
+  assert.equal(inspectProbe(fixture(5,3840,2160),'short').width,3840)
+  assert.equal(inspectProbe(fixture(5,2160,3840),'short').height,3840)
+  assert.throws(()=>inspectProbe(fixture(5,7680,4320),'short'),/video_dimensions_exceeded/)
+  assert.throws(()=>inspectProbe(fixture(5,3840,2400),'short'),/video_dimensions_exceeded/)
+})
+
+test('bounded production encoder generates valid portrait 1080p HLS and short preview', async () => {
+  const dir=mkdtempSync(join(tmpdir(),'loop-memory-fixture-'))
+  try {
+    const source=join(dir,'input.mp4')
+    execFileSync('ffmpeg',['-v','error','-y','-f','lavfi','-i','testsrc2=s=1080x1920:r=30:d=3','-c:v','libx264','-threads','1','-preset','ultrafast',source],{timeout:30000})
+    await runCommand('ffmpeg',transcodeArguments(source,dir,1080,1920,5000),60000)
+    const probe=JSON.parse(await runCommand('ffprobe',['-v','error','-show_entries','stream=width,height','-of','json',join(dir,'index.m3u8')],30000))
+    assert.equal(probe.streams[0].width,1080)
+    assert.equal(probe.streams[0].height,1920)
+    await runCommand('ffmpeg',transcodeArguments(source,dir,360,640,800,1),60000)
+    const preview=JSON.parse(await runCommand('ffprobe',['-v','error','-show_entries','format=duration:stream=width,height','-of','json',join(dir,'index.m3u8')],30000))
+    assert.equal(preview.streams[0].width,360)
+    assert.ok(Number(preview.format.duration)<=1.25)
+  } finally {rmSync(dir,{recursive:true,force:true})}
+})
+
+test('bounded source decoder handles 4K input downscaled to 1080p', async () => {
+  const dir=mkdtempSync(join(tmpdir(),'loop-memory-4k-'))
+  try {
+    const source=join(dir,'input.mp4')
+    execFileSync('ffmpeg',['-v','error','-y','-f','lavfi','-i','testsrc2=s=3840x2160:r=15:d=1','-c:v','libx264','-threads','1','-preset','ultrafast',source],{timeout:30000})
+    await runCommand('ffmpeg',transcodeArguments(source,dir,1920,1080,5000),60000)
+    const probe=JSON.parse(await runCommand('ffprobe',['-v','error','-show_entries','stream=width,height','-of','json',join(dir,'index.m3u8')],30000))
+    assert.equal(probe.streams[0].width,1920)
+    assert.equal(probe.streams[0].height,1080)
+  } finally {rmSync(dir,{recursive:true,force:true})}
 })
