@@ -34,6 +34,7 @@ import {
 import { supabase, supabaseConfigError } from './lib/supabase'
 import {
   addComment,
+  deleteComment,
   compactCount,
   formatDuration,
   loadCreatorDashboard,
@@ -925,6 +926,7 @@ function App() {
   const [commentDraft, setCommentDraft] = useState('')
   const [replyingTo, setReplyingTo] = useState<VideoComment | null>(null)
   const [isPostingComment, setIsPostingComment] = useState(false)
+  const [deletingCommentId, setDeletingCommentId] = useState('')
   const [reportingVideo, setReportingVideo] = useState<Video | null>(null)
   const [reportCategory, setReportCategory] = useState<ReportCategory>('other')
   const [reportDetails, setReportDetails] = useState('')
@@ -1582,6 +1584,34 @@ function App() {
     commentsRequestRef.current += 1
     setActiveCommentsVideo(null)
     setReplyingTo(null)
+  }
+
+  async function handleDeleteComment(comment: VideoComment) {
+    const client = supabase
+    const video = activeCommentsVideo
+    const userId = session?.user.id
+    if (!client || !video || video.isDemo || !userId || deletingCommentId ||
+        (comment.authorId !== userId && video.creatorId !== userId)) return
+    if (!window.confirm('Delete this comment and its replies?')) return
+    const request = commentsRequestRef.current
+    setDeletingCommentId(comment.id)
+    try {
+      await deleteComment(client, comment.id)
+      // The server may cascade replies beyond the first page; reload actual running totals.
+      const [updated, fresh] = await Promise.all([
+        loadComments(client, video.id),
+        loadPublicVideoById(client, video.id),
+      ])
+      if (fresh) updateFeedVideo(video.id, current => ({ ...current, comments: fresh.comments }))
+      if (commentsRequestRef.current === request) {
+        setComments(updated)
+        setReplyingTo(current => current && updated.some(item => item.id === current.id) ? current : null)
+        setCommentsError('')
+      }
+      setToast('Comment deleted.')
+    } catch (error: unknown) {
+      setToast(error instanceof Error ? error.message : 'Could not update comments. Reopen the comments to refresh.')
+    } finally { setDeletingCommentId('') }
   }
 
   async function handleCommentSubmit(event: FormEvent<HTMLFormElement>) {
@@ -3137,6 +3167,11 @@ function App() {
                     >
                       Reply
                     </button>
+                    {!activeCommentsVideo.isDemo && session?.user.id && (comment.authorId === session.user.id || activeCommentsVideo.creatorId === session.user.id) && (
+                      <button className="comment-reply-button" type="button" disabled={Boolean(deletingCommentId)} onClick={() => void handleDeleteComment(comment)}>
+                        {deletingCommentId === comment.id ? 'Deleting…' : 'Delete'}
+                      </button>
+                    )}
                   </div>
                 </article>
               ))}
