@@ -435,3 +435,8 @@ export async function setPinnedVideo(client: SupabaseClient, videoId: string | n
   const { error } = await client.rpc('set_pinned_video', { p_video_id: videoId })
   if (error) throw new Error('Could not update pinned video.')
 }
+
+export async function deleteComment(client: SupabaseClient, commentId: string): Promise<void> {
+  const { data, error } = await client.from('comments').delete().eq('id', commentId).select('id')
+  if (error || !Array.isArray(data) || data.length !== 1) throw new Error('You cannot delete this comment.')
+}
