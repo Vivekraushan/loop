@@ -108,7 +108,7 @@ export function headersForCors(request: Request, env: Env): Headers {
   if (origin && allowedOrigins(env).has(origin)) {
     headers.set('Access-Control-Allow-Origin', origin)
     headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, OPTIONS')
-    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, Range, If-Range, X-Loop-Processor-Signature, X-Razorpay-Signature, X-Razorpay-Event-Id')
+    headers.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, Range, If-Range, X-Loop-Content-Declaration, X-Loop-Processor-Signature, X-Razorpay-Signature, X-Razorpay-Event-Id')
     headers.set('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range, ETag')
     headers.set('Access-Control-Max-Age', '600')
   }
@@ -268,4 +268,5 @@ export function base64UrlDecode(value: string): string {
 export function uuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
 }
+
 
