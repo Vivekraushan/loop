@@ -1,13 +1,13 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
-import { inspectProbe, renditionSize, renditionLadder, encodePreset, VideoInspectionError, MAX_VIDEO_BYTES } from './video-policy.js'
+import { inspectProbe, renditionSize, renditionLadder, encodePreset, VideoInspectionError, MAX_VIDEO_BYTES, runCommand, transcodeArguments } from './video-policy.js'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { generatePreviewEdit, parsePreviewEdit } from './preview-edit.js'
 
@@ -150,43 +150,6 @@ function respond(response: ServerResponse, status: number, body: unknown): void 
   response.end(JSON.stringify(body))
 }
 
-function runCommand(command: string, args: string[], timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    let stdout = ''
-    let timedOut = false
-    let stdoutExceeded = false
-    const timeout = setTimeout(() => {
-      timedOut = true
-      child.kill('SIGKILL')
-    }, timeoutMs)
-
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk
-      if (stdout.length > 8 * 1024 * 1024) { stdoutExceeded = true; child.kill('SIGKILL') }
-    })
-    // Drain stderr without retaining filenames, media metadata or paths.
-    child.stderr.resume()
-    child.on('error', (error) => {
-      clearTimeout(timeout)
-      reject(error)
-    })
-    child.on('close', (code) => {
-      clearTimeout(timeout)
-      if (timedOut) {
-        reject(new VideoInspectionError(command === 'ffprobe' ? 'video_probe_timeout' : 'ffmpeg_timeout'))
-      } else if (stdoutExceeded) {
-        reject(new VideoInspectionError(command === 'ffprobe' ? 'video_probe_output_limit' : 'ffmpeg_output_limit'))
-      } else if (code !== 0) {
-        reject(new VideoInspectionError(command === 'ffprobe' ? 'video_probe_failed' : 'ffmpeg_exit_nonzero'))
-      } else {
-        resolve(stdout)
-      }
-    })
-  })
-}
-
 async function inspectVideo(sourcePath: string, format: VideoJob['metadata']['format']): Promise<ProbeResult> {
   let stdout: string
   try {
@@ -201,41 +164,6 @@ async function inspectVideo(sourcePath: string, format: VideoJob['metadata']['fo
   let parsed: unknown
   try { parsed = JSON.parse(stdout) } catch { throw new VideoInspectionError('invalid_probe_metadata') }
   return inspectProbe(parsed, format)
-}
-
-function transcodeArguments(
-  sourcePath: string,
-  outputPath: string,
-  width: number,
-  height: number,
-  bitrateKbps: number,
-  duration?: number,
-): string[] {
-  return [
-    '-hide_banner', '-nostdin', '-y',
-    ...(duration === undefined ? [] : ['-t', String(duration)]),
-    '-i', sourcePath,
-    '-map', '0:V:0',
-    '-map', '0:a:0?',
-    '-sn', '-dn',
-    '-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`,
-    '-c:v', 'libx264',
-    '-preset', encodePreset(width, height),
-    '-profile:v', 'main',
-    '-crf', '22',
-    '-maxrate', `${bitrateKbps}k`,
-    '-bufsize', `${bitrateKbps * 2}k`,
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    '-ac', '2',
-    '-force_key_frames', 'expr:gte(t,n_forced*4)',
-    '-f', 'hls',
-    '-hls_time', '4',
-    '-hls_playlist_type', 'vod',
-    '-hls_flags', 'independent_segments',
-    '-hls_segment_filename', join(outputPath, 'segment_%05d.ts'),
-    join(outputPath, 'index.m3u8'),
-  ]
 }
 
 async function encode(
@@ -425,7 +353,7 @@ async function processJob(job: VideoJob): Promise<void> {
       '-i', sourcePath,
       '-map', '0:V:0', '-frames:v', '1',
       '-vf', "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-      '-q:v', '3',
+      '-threads', '1', '-q:v', '3',
       posterPath,
     ], 60_000)
     if ((await stat(posterPath)).size === 0) throw new Error('Generated poster is empty')
