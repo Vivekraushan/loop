@@ -26,6 +26,7 @@ import {
   Search,
   Settings,
   Share2,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
@@ -886,6 +887,7 @@ function VideoPlayer({
 
 function App() {
   const [session, setSession] = useState<Session | null>(null)
+  const [adminIdentity, setAdminIdentity] = useState<string | null>(null)
   const [authStatus, setAuthStatus] = useState<AuthStatus>(supabase ? 'loading' : 'unconfigured')
   const [profile, setProfile] = useState<Profile | null>(null)
   const [profileStatus, setProfileStatus] = useState<ProfileStatus>('idle')
@@ -1014,6 +1016,7 @@ function App() {
   const commentsRequestRef = useRef(0)
 
   const signedIn = Boolean(session?.user)
+  const isAdmin = Boolean(session?.user.id && adminIdentity === session.user.id)
   const isExplore = activeNav === 'Explore'
   const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || profileEditorOpen || creatorDashboardOpen || myVideosOpen || menuOpen || publicCreatorStatus !== 'idle')
 
@@ -1044,6 +1047,7 @@ function App() {
       setSession(nextSession)
       setAuthStatus('ready')
       if (userChanged) {
+        setAdminIdentity(null)
         setProfile(null)
         setProfileError('')
         setProfileStatus(nextSession ? 'loading' : 'idle')
@@ -1086,6 +1090,23 @@ function App() {
       subscription.unsubscribe()
     }
   }, [])
+
+  // The server, not the email address or profile metadata, determines admin access.
+  useEffect(() => {
+    const userId = session?.user.id
+    if (!userId) return
+    const controller = new AbortController()
+    let active = true
+    void apiFetch('/v1/admin/session', { signal: controller.signal }).then((result) => {
+      if (!active) return
+      const allowed = typeof result === 'object' && result !== null &&
+        'admin' in result && result.admin === true
+      setAdminIdentity(allowed ? userId : null)
+    }).catch(() => {
+      if (active) setAdminIdentity(null)
+    })
+    return () => { active = false; controller.abort() }
+  }, [session?.user.id, session?.access_token])
 
   useEffect(() => {
     const userId = session?.user.id
@@ -2434,6 +2455,7 @@ function App() {
         <div className="topbar-actions">
           {signedIn ? (
             <>
+              {isAdmin && <button className="icon-button" type="button" aria-label="Admin panel" title="Admin panel" onClick={() => window.location.assign('/admin')}><ShieldCheck size={20} /></button>}
               <button className="icon-button" type="button" aria-label="Messages" onClick={() => setChat({})}><MessageCircle size={19} /></button>
               <button className="icon-button notification-button" type="button" aria-label="Notifications" onClick={() => window.location.assign('/notices')}>
                 <Bell size={19} />
@@ -2548,6 +2570,7 @@ function App() {
                 <button type="button" onClick={openProfileEditor}><Settings size={16} /> Edit profile</button>
                 <button type="button" onClick={() => void openPublicCreator(session?.user.id)}><Pin size={16} /> My public profile</button>
                 <button type="button" onClick={() => void openMyVideos()}><Play size={16} /> My videos</button>
+                {isAdmin && <button type="button" onClick={() => window.location.assign('/admin')}><ShieldCheck size={16} /> Admin panel</button>}
                 <button type="button" onClick={handleSignOut} disabled={isSigningOut}>
                   <LogOut size={16} /> {isSigningOut ? 'Signing out…' : 'Sign out'}
                 </button>
