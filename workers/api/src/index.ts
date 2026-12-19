@@ -602,7 +602,7 @@ async function updatePreview(request: Request, env: Env, videoId: string): Promi
   let generated: Response
   try {
     generated = await fetch(processor, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(85_000),
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(85_000),
       headers: { 'Content-Type': 'application/json', 'X-Loop-Processor-Signature': signature }, body,
     })
   } catch {
@@ -1088,9 +1088,11 @@ async function finishJob(env: Env, job: Record<string, unknown>, attempt: number
   return result
 }
 
+// Cloudflare Workers may reject redirect: 'error' without a compatibility flag.
+// Manual redirects retain the no-forwarding security boundary; non-2xx is rejected.
 async function processorHealth(processorUrl: string): Promise<'idle' | 'busy' | 'unavailable'> {
   try {
-    const response = await fetch(new URL('/health', processorUrl), { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(80_000) })
+    const response = await fetch(new URL('/health', processorUrl).href, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(80_000) })
     if (!response.ok) return 'unavailable'
     const state = asRecord(await response.json())
     if (state.status !== 'ok' || typeof state.activeJobs !== 'number' || !Number.isSafeInteger(state.activeJobs) || state.activeJobs < 0) return 'unavailable'
@@ -1154,7 +1156,7 @@ async function dispatchVideoJob(message: QueueMessage, env: Env): Promise<void> 
     const signature = await hmacHex(secret, payload)
     deliveryUncertain = true
     const response = await fetch(processorUrl, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(25_000),
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(25_000),
       headers: { 'Content-Type': 'application/json', 'X-Loop-Processor-Signature': signature }, body: payload,
     })
     if (response.status === 202) return
@@ -1162,7 +1164,7 @@ async function dispatchVideoJob(message: QueueMessage, env: Env): Promise<void> 
     // may mean the job already started. Keep its attempt valid until recovery.
     if (response.status === 503) {
       try { deliveryUncertain = asRecord(await response.json()).error !== 'Processor is busy.' } catch { /* uncertain */ }
-    } else if ([400, 401, 413].includes(response.status)) {
+    } else if ((response.status >= 300 && response.status < 400) || [400, 401, 413].includes(response.status)) {
       deliveryUncertain = false
     }
     throw new ApiError('Processor did not accept the job.', 502, 'processor_unavailable')
