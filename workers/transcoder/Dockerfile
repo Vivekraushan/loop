@@ -17,6 +17,12 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
+# Verify the actual runtime FFmpeg binary and bounded production encoder
+# on synthetic fixtures before Render can start this image.
+COPY src/video-policy.ts ./src/video-policy.ts
+COPY tests/video-policy.test.mjs ./tests/video-policy.test.mjs
+RUN node --experimental-strip-types --test tests/video-policy.test.mjs \
+  && rm -rf src tests
 
 ENV PORT=8080
 USER node
