@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
-import { inspectProbe, renditionSize, renditionLadder, VideoInspectionError, MAX_VIDEO_BYTES } from './video-policy.js'
+import { inspectProbe, renditionSize, renditionLadder, encodePreset, VideoInspectionError, MAX_VIDEO_BYTES } from './video-policy.js'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { generatePreviewEdit, parsePreviewEdit } from './preview-edit.js'
 
@@ -154,8 +154,8 @@ function runCommand(command: string, args: string[], timeoutMs: number): Promise
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
-    let stderrTail = ''
     let timedOut = false
+    let stdoutExceeded = false
     const timeout = setTimeout(() => {
       timedOut = true
       child.kill('SIGKILL')
@@ -164,12 +164,10 @@ function runCommand(command: string, args: string[], timeoutMs: number): Promise
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       stdout += chunk
-      if (stdout.length > 8 * 1024 * 1024) child.kill('SIGKILL')
+      if (stdout.length > 8 * 1024 * 1024) { stdoutExceeded = true; child.kill('SIGKILL') }
     })
-    child.stderr.setEncoding('utf8')
-    child.stderr.on('data', (chunk: string) => {
-      stderrTail = (stderrTail + chunk).slice(-6000)
-    })
+    // Drain stderr without retaining filenames, media metadata or paths.
+    child.stderr.resume()
     child.on('error', (error) => {
       clearTimeout(timeout)
       reject(error)
@@ -177,9 +175,11 @@ function runCommand(command: string, args: string[], timeoutMs: number): Promise
     child.on('close', (code) => {
       clearTimeout(timeout)
       if (timedOut) {
-        reject(new Error(`${command} timed out`))
+        reject(new VideoInspectionError(command === 'ffprobe' ? 'video_probe_timeout' : 'ffmpeg_timeout'))
+      } else if (stdoutExceeded) {
+        reject(new VideoInspectionError(command === 'ffprobe' ? 'video_probe_output_limit' : 'ffmpeg_output_limit'))
       } else if (code !== 0) {
-        reject(new Error(`${command} exited with ${code}: ${stderrTail.slice(-1000)}`))
+        reject(new VideoInspectionError(command === 'ffprobe' ? 'video_probe_failed' : 'ffmpeg_exit_nonzero'))
       } else {
         resolve(stdout)
       }
@@ -195,8 +195,7 @@ async function inspectVideo(sourcePath: string, format: VideoJob['metadata']['fo
       '-of', 'json', sourcePath,
     ], 30_000)
   } catch (error: unknown) {
-    const reason = error instanceof Error && 'code' in error && error.code === 'ENOENT' ? 'ffprobe_unavailable'
-      : error instanceof Error && error.message === 'ffprobe timed out' ? 'video_probe_timeout' : 'video_probe_failed'
+    const reason = error instanceof VideoInspectionError ? error.reason : error instanceof Error && 'code' in error && error.code === 'ENOENT' ? 'ffprobe_unavailable' : 'video_probe_failed'
     throw new VideoInspectionError(reason)
   }
   let parsed: unknown
@@ -221,7 +220,7 @@ function transcodeArguments(
     '-sn', '-dn',
     '-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`,
     '-c:v', 'libx264',
-    '-preset', 'veryfast',
+    '-preset', encodePreset(width, height),
     '-profile:v', 'main',
     '-crf', '22',
     '-maxrate', `${bitrateKbps}k`,
@@ -393,7 +392,10 @@ async function processJob(job: VideoJob): Promise<void> {
       const outputPath = join(fullDirectory, `${rendition.resolution}p`)
       const size = renditionSize(width, height, rendition.resolution)
       await mkdir(outputPath)
+      const started = Date.now()
+      console.info('Video rendition started', { jobId: job.jobId, resolution: rendition.resolution, durationSeconds, width: size.width, height: size.height, preset: encodePreset(size.width, size.height) })
       await encode(sourcePath, outputPath, size.width, size.height, rendition.bitrateKbps)
+      console.info('Video rendition completed', { jobId: job.jobId, resolution: rendition.resolution, elapsedMs: Date.now() - started })
       outputs.push({ ...rendition, ...size })
     }
     await writeMasterPlaylist(fullDirectory, outputs)
