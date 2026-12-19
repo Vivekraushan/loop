@@ -32,7 +32,7 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
       if(delivery==='busy')return Response.json({error:'Processor is busy.'},{status:503})
       return Response.json({accepted:true},{status:202})
     }
-    if(p.endsWith('/rpc/create_video_upload')){created.push(JSON.parse(init.body));return Response.json(uploadId)}
+    if(p.endsWith('/rpc/create_video_upload_declared')){created.push(JSON.parse(init.body));return Response.json(uploadId)}
     if(p.endsWith('/rpc/finalize_video_processing_job')){
       const a=JSON.parse(init.body);published.push(a)
       if(a.p_attempt!==job.attempts)return Response.json('stale')
@@ -59,8 +59,11 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
     throw new Error('Unexpected fixture request '+p)
   })
   const request=(path,method,body)=>worker.fetch(new Request('https://api.test'+path,{method,headers:{Authorization:'Bearer fixture','Content-Type':'application/json'},body:typeof body==='string'||body instanceof Uint8Array?body:JSON.stringify(body)}),env)
-  const spec={title:'fixture',format:'short',durationSeconds:1,category:'General',totalBytes:524288000,contentType:'video/mp4'}
+  const spec={contentDeclaration:'v1',title:'fixture',format:'short',durationSeconds:1,category:'General',totalBytes:524288000,contentType:'video/mp4'}
+  assert.equal((await request('/v1/uploads','POST',{...spec,contentDeclaration:undefined})).status,400)
+  assert.equal(created.length,0)
   assert.equal((await request('/v1/uploads','POST',spec)).status,201)
+  assert.equal(created[0].p_declaration_version,'v1')
   assert.equal(created[0].p_preview_seconds,1)
   assert.equal((await request('/v1/uploads','POST',{...spec,totalBytes:524288001})).status,400)
   assert.equal((await request('/v1/uploads','POST',{...spec,durationSeconds:0})).status,400)
@@ -143,3 +146,4 @@ test('creator removal uses authenticated owner, rejects protection, retries boun
   row.next_attempt_at='2020-01-01T00:00:00Z';await worker.scheduled({},env)
   assert.ok(row.completed_at);assert.deepEqual([...objects],[unrelated])
 })
+

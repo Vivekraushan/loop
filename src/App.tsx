@@ -123,7 +123,7 @@ type Profile = {
 type AuthStatus = 'loading' | 'ready' | 'error' | 'unconfigured'
 type ProfileStatus = 'idle' | 'loading' | 'ready' | 'missing' | 'error'
 type AuthStep = 'email' | 'otp'
-type ReportCategory = 'spam' | 'harassment' | 'copyright' | 'unsafe' | 'other'
+type ReportCategory = 'spam' | 'harassment' | 'copyright' | 'unsafe' | 'other' | 'nonconsensual' | 'minor_safety' | 'sexual_content'
 
 const sampleHls = '/hls-demo/stream.m3u8'
 
@@ -936,6 +936,8 @@ function App() {
   const [isSubmittingReport, setIsSubmittingReport] = useState(false)
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [storyUploadOpen, setStoryUploadOpen] = useState(false)
+  const [uploadDeclaration, setUploadDeclaration] = useState(false)
+  const [storyDeclaration, setStoryDeclaration] = useState(false)
   const [selectedUploadFile, setSelectedUploadFile] = useState<File | null>(null)
   const [selectedStoryFile, setSelectedStoryFile] = useState<File | null>(null)
   const [uploadTitle, setUploadTitle] = useState('')
@@ -1931,7 +1933,7 @@ function App() {
   }
 
   async function removeLibraryVideo(item: CreatorVideoItem) {
-    if (!session?.user.id || item.stage === 'processing' || removingVideoId) return
+    if (!session?.user.id || item.stage === 'processing' || item.stage === 'review' || removingVideoId) return
     if (!window.confirm(`Permanently remove “${item.title}”? Its associated comments and media will be removed. Purchased or reported videos cannot be removed here.`)) return
     const request = myVideosRequestRef.current
     const userId = session.user.id
@@ -2106,6 +2108,7 @@ function App() {
     setUploadMessageError(false)
     setUploadProgress(0)
     setUploadCanCancel(false)
+    setUploadDeclaration(false)
     setUploadModalOpen(true)
   }
 
@@ -2113,11 +2116,13 @@ function App() {
     if (!requireSignIn()) return
     setStoryUploadError('')
     setSelectedStoryFile(null)
+    setStoryDeclaration(false)
     setStoryUploadOpen(true)
   }
 
   function handleVideoFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0] ?? null
+    setUploadDeclaration(false)
     setSelectedUploadFile(file && file.size <= 500 * 1024 * 1024 ? file : null)
     setUploadDuration(0)
     setUploadMessage('')
@@ -2161,6 +2166,7 @@ function App() {
   async function handleVideoUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!requireSignIn() || !session) return
+    if (!uploadDeclaration) { setUploadMessage('Confirm the content declaration before uploading.'); setUploadMessageError(true); return }
     const file = selectedUploadFile
     const title = uploadTitle.trim()
     const category = uploadCategory.trim()
@@ -2267,6 +2273,7 @@ function App() {
             category,
             totalBytes: file.size,
             contentType,
+            contentDeclaration: 'v1',
           }),
         }))
         if (typeof created.uploadId !== 'string' || typeof created.videoId !== 'string' || typeof created.partSizeBytes !== 'number') {
@@ -2397,6 +2404,7 @@ function App() {
   async function handleStoryUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!requireSignIn() || !selectedStoryFile) return
+    if (!storyDeclaration) { setStoryUploadError('Confirm the content declaration before sharing.'); return }
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(selectedStoryFile.type) || selectedStoryFile.size > 10 * 1024 * 1024) {
       setStoryUploadError('Choose a JPEG, PNG, or WebP image up to 10 MB.')
       return
@@ -2406,7 +2414,7 @@ function App() {
     try {
       await apiFetch('/v1/stories', {
         method: 'POST',
-        headers: { 'Content-Type': selectedStoryFile.type },
+        headers: { 'Content-Type': selectedStoryFile.type, 'X-Loop-Content-Declaration': 'v1' },
         body: selectedStoryFile,
       })
       setStoryUploadOpen(false)
@@ -3031,11 +3039,11 @@ function App() {
                   <div className="my-video-info">
                     <strong>{item.title}</strong>
                     <small>{formatDuration(item.durationSeconds)} · {item.visibility === 'exclusive' ? 'Exclusive' : 'Public'} · {new Date(item.createdAt).toLocaleDateString()}</small>
-                    <span className={`my-video-status my-video-status-${item.stage}`}>{({ uploading: 'Uploading', preparing: 'Preparing', queued: 'Waiting in queue', processing: 'Processing', ready: 'Published', failed: 'Failed' })[item.stage]}</span>
+                    <span className={`my-video-status my-video-status-${item.stage}`}>{({ uploading: 'Uploading', preparing: 'Preparing', queued: 'Waiting in queue', processing: 'Processing', ready: 'Published', failed: 'Failed', review: 'Under review' })[item.stage]}</span>
                   </div>
                   <div className="my-video-actions">
                     {item.stage === 'ready' && <button type="button" className="button" onClick={() => void playLibraryVideo(item)} aria-label={`Play ${item.title}`}><Play size={15} /> View</button>}
-                    <button type="button" className="button" disabled={Boolean(removingVideoId) || item.stage === 'processing'} onClick={() => void removeLibraryVideo(item)} aria-label={`Delete ${item.title}`}><Trash2 size={15} />{removingVideoId === item.id ? 'Removing…' : 'Delete'}</button>
+                    <button type="button" className="button" disabled={Boolean(removingVideoId) || item.stage === 'processing' || item.stage === 'review'} onClick={() => void removeLibraryVideo(item)} aria-label={`Delete ${item.title}`}><Trash2 size={15} />{removingVideoId === item.id ? 'Removing…' : 'Delete'}</button>
                   </div>
                 </li>
               ))}
@@ -3153,6 +3161,7 @@ function App() {
                   <p className="upload-hint">A short preview remains public. Payment and full-playback access are verified server-side.</p>
                 </>
               )}
+              <label className="upload-declaration"><input type="checkbox" required checked={uploadDeclaration} disabled={isUploading} onChange={event => setUploadDeclaration(event.target.checked)} /><span>I am 18 or older, have permission to share this content from everyone depicted, and confirm it contains no sexually explicit, exploitative, non-consensual or illegal material.</span></label>
               {uploadProgress > 0 && <progress className="upload-progress" max={100} value={uploadProgress} aria-label="Upload progress" />}
               {uploadMessage && <p className={`auth-message ${uploadMessageError ? 'auth-message-error' : ''}`} role={uploadMessageError ? 'alert' : 'status'}>{uploadMessage}</p>}
               {isUploading && (
@@ -3165,7 +3174,7 @@ function App() {
                   {isCancellingUpload ? 'Cancelling upload…' : uploadCanCancel ? 'Cancel upload' : 'Preparing cancellation…'}
                 </button>
               )}
-              <button className="button button-dark auth-submit" type="submit" disabled={isUploading || !selectedUploadFile}>
+              <button className="button button-dark auth-submit" type="submit" disabled={isUploading || !selectedUploadFile || !uploadDeclaration}>
                 {isUploading ? `Uploading ${uploadProgress}%…` : 'Upload video'} <Upload size={16} />
               </button>
             </form>
@@ -3188,10 +3197,11 @@ function App() {
                 accept="image/jpeg,image/png,image/webp"
                 required
                 disabled={isUploadingStory}
-                onChange={(event) => setSelectedStoryFile(event.target.files?.[0] ?? null)}
+                onChange={(event) => { setStoryDeclaration(false); setSelectedStoryFile(event.target.files?.[0] ?? null) }}
               />
+              <label className="upload-declaration"><input type="checkbox" required checked={storyDeclaration} disabled={isUploadingStory} onChange={event => setStoryDeclaration(event.target.checked)} /><span>I am 18 or older, have permission to share this content from everyone depicted, and confirm it contains no sexually explicit, exploitative, non-consensual or illegal material.</span></label>
               {storyUploadError && <p className="auth-message auth-message-error" role="alert">{storyUploadError}</p>}
-              <button className="button button-dark auth-submit" type="submit" disabled={isUploadingStory || !selectedStoryFile}>
+              <button className="button button-dark auth-submit" type="submit" disabled={isUploadingStory || !selectedStoryFile || !storyDeclaration}>
                 {isUploadingStory ? 'Sharing story…' : 'Share story'} <ArrowRight size={16} />
               </button>
             </form>
@@ -3332,6 +3342,9 @@ function App() {
                 <option value="harassment">Harassment</option>
                 <option value="copyright">Copyright</option>
                 <option value="unsafe">Unsafe content</option>
+                <option value="nonconsensual">Non-consensual or unauthorized intimate content</option>
+                <option value="minor_safety">Child safety concern</option>
+                <option value="sexual_content">Sexually explicit content</option>
                 <option value="other">Other</option>
               </select>
               <label htmlFor="report-details">Details <span className="optional-label">optional · up to 1,000 characters</span></label>

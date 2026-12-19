@@ -441,7 +441,7 @@ export async function deleteComment(client: SupabaseClient, commentId: string): 
   if (error || !Array.isArray(data) || data.length !== 1) throw new Error('You cannot delete this comment.')
 }
 
-export type CreatorVideoStage = 'uploading' | 'preparing' | 'queued' | 'processing' | 'ready' | 'failed'
+export type CreatorVideoStage = 'uploading' | 'preparing' | 'queued' | 'processing' | 'ready' | 'failed' | 'review'
 export type CreatorVideoItem = {
   id: string
   title: string
@@ -462,7 +462,7 @@ export async function loadMyVideos(client: SupabaseClient, before?: { createdAt:
     const row = record(value)
     const stage = stringField(row, 'stage')
     const visibility = stringField(row, 'visibility')
-    if (stage !== 'uploading' && stage !== 'preparing' && stage !== 'queued' && stage !== 'processing' && stage !== 'ready' && stage !== 'failed') throw new Error('Invalid video status.')
+    if (stage !== 'uploading' && stage !== 'preparing' && stage !== 'queued' && stage !== 'processing' && stage !== 'ready' && stage !== 'failed' && stage !== 'review') throw new Error('Invalid video status.')
     if (visibility !== 'public' && visibility !== 'exclusive') throw new Error('Invalid video visibility.')
     return {
       id: stringField(row, 'id'), title: stringField(row, 'title'),

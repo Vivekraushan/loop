@@ -3067,3 +3067,13 @@ button.creator-profile-link,
 
 .my-video-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .my-video-actions button { flex-shrink: 0; }
+
+.age-gate { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: #f7f7f3; color: #22241f; }
+.age-gate-card { width: min(100%, 430px); padding: 32px; border: 1px solid #dedfd7; border-radius: 22px; background: #fff; display: grid; gap: 16px; box-shadow: 0 12px 45px #22241f0d; }
+.age-gate-brand { font-size: 32px; letter-spacing: -0.08em; }
+.age-gate-card h1 { font-size: clamp(26px, 5vw, 38px); line-height: 1.1; margin: 0; }
+.age-gate-card p { margin: 0; line-height: 1.55; }
+.age-gate-note { font-size: 13px; color: #686b64; }
+.age-gate-card .button { justify-content: center; }
+.upload-declaration { display: flex !important; align-items: flex-start; gap: 10px; font-size: 13px; font-weight: 400 !important; line-height: 1.5; margin: 12px 0; }
+.upload-declaration input[type="checkbox"] { width: 18px; height: 18px; flex: 0 0 18px; margin-top: 2px; }

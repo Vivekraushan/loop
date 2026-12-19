@@ -680,6 +680,7 @@ async function createStory(request: Request, env: Env): Promise<Response> {
   const user = await authUser(request, env)
   if (!user) throw new ApiError('Sign in is required.', 401, 'unauthorized')
   await enforceRateLimit(request, env, 'story-create', user.id)
+  if (request.headers.get('X-Loop-Content-Declaration') !== 'v1') throw new ApiError('Confirm the content declaration before sharing.', 400, 'content_declaration_required')
   const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].toLowerCase() ?? ''
   const extension = extensionForImage(contentType)
   const bytes = await readLimitedBody(request, 10 * 1024 * 1024)
@@ -704,6 +705,8 @@ async function createStory(request: Request, env: Env): Promise<Response> {
         creator_id: user.id,
         media_key: mediaKey,
         media_type: 'image',
+        content_declaration_version: 'v1',
+        content_declared_at: new Date().toISOString(),
         expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       }),
     })
@@ -844,6 +847,7 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
   await enforceRateLimit(request, env, 'upload-create', user.id)
   requireUploadPipeline(env)
   const data = await requestJson(request)
+  if (data.contentDeclaration !== 'v1') throw new ApiError('Confirm the content declaration before uploading.', 400, 'content_declaration_required')
   const title = requiredString(data.title, 'Title', 120)
   const description = typeof data.description === 'string' ? data.description.trim().slice(0, 2000) : ''
   const format = data.format
@@ -897,7 +901,7 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
   })
 
   try {
-    await dbRequest(env, 'rpc/create_video_upload', {
+    await dbRequest(env, 'rpc/create_video_upload_declared', {
       method: 'POST',
       body: JSON.stringify({
         p_video_id: videoId,
@@ -915,6 +919,7 @@ async function createVideoUpload(request: Request, env: Env): Promise<Response> 
         p_multipart_upload_id: multipart.uploadId,
         p_total_bytes: totalBytes,
         p_content_type: contentType.toLowerCase(),
+        p_declaration_version: 'v1',
       }),
     })
   } catch (error) {
@@ -1766,4 +1771,5 @@ export default {
     if (results.some(result => result.status === 'rejected')) console.warn('Scheduled recovery incomplete')
   },
 }
+
 
