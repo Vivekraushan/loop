@@ -40,7 +40,7 @@ export interface R2Bucket {
 }
 
 export interface QueueBinding {
-  send(message: unknown): Promise<void>
+  send(message: unknown, options?: { delaySeconds?: number }): Promise<void>
 }
 
 export interface RateLimitBinding {
