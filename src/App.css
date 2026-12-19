@@ -3055,3 +3055,12 @@ button.creator-profile-link,
 .creator-profile-pinned, .cover-pinned { display: inline-flex; align-items: center; gap: 4px; }
 .cover-pinned { position: absolute; top: 42px; left: 10px; z-index: 2; padding: 4px 7px; border-radius: 8px; color: #fff; background: rgba(0,0,0,.65); font-size: 11px; }
 .verified-check { margin-left: 4px; background: #1676da; vertical-align: middle; flex-shrink: 0; }
+
+.my-video-list { list-style: none; padding: 0; margin: 14px 0; display: grid; gap: 8px; max-height: 52vh; overflow-y: auto; }
+.my-video-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; border: 1px solid #e5e5df; border-radius: 12px; padding: 12px; }
+.my-video-info { display: grid; gap: 5px; min-width: 0; }
+.my-video-info strong { overflow-wrap: anywhere; }
+.my-video-info small { color: #777970; font-size: 12px; }
+.my-video-status { font-size: 12px; font-weight: 600; color: #8b560c; }
+.my-video-status-ready { color: #247544; }
+.my-video-status-failed { color: #b82929; }
