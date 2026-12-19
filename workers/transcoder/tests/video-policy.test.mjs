@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { inspectProbe, renditionSize, renditionLadder, MAX_VIDEO_BYTES } from '../src/video-policy.ts'
+import { inspectProbe, renditionSize, renditionLadder, encodePreset, MAX_VIDEO_BYTES } from '../src/video-policy.ts'
 const fixture = (duration,width,height) => ({format:{duration:String(duration)},streams:[{codec_type:'video',width,height}]})
 test('video duration and resolution constraints use exact metadata, not the old arbitrary minimums',()=>{
   assert.equal(inspectProbe(fixture(1,160,90),'short').durationSeconds,1)
@@ -44,4 +44,12 @@ test('real FFmpeg probes and encodes a 2-second 160×90 video with no upscale',(
     const encoded=JSON.parse(execFileSync('ffprobe',['-v','error','-show_entries','stream=width,height','-of','json',output],{encoding:'utf8'}))
     assert.equal(encoded.streams[0].width,160);assert.equal(encoded.streams[0].height,90)
   }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('HD encoder uses the faster preset without changing dimensions or bitrate policy',()=>{
+  assert.equal(encodePreset(640,360),'veryfast')
+  assert.equal(encodePreset(1280,720),'superfast')
+  assert.equal(encodePreset(1080,1920),'superfast')
+  assert.deepEqual(renditionLadder(1920,1080).map(x=>x.resolution),[360,480,720,1080])
+  assert.equal(renditionLadder(1920,1080).at(-1).bitrateKbps,5000)
 })
