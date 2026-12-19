@@ -11,9 +11,12 @@
 - [x] Keep one preview active at a time; on Explore select one in four tiles and cap playback at eight seconds. Stop previews when out of view, hidden, or covered by another UI; wait for scroll to settle before starting.
 - [x] Remove bulk thumbnail preloads, prioritize the first visible poster, lazy-load avatars and nonessential thumbnails.
 - [x] Load messaging only when opened; fetch the preview manifest and HLS library concurrently on browsers that need HLS.js.
-- [ ] Verify CI, authenticated/guest navigation, loading failures, mobile layout, preview handoff, and full playback on a staging/preview deployment before production.
-- [ ] Measure before/after cold and warm loads, LCP, CLS, INP and preview start on desktop and mid-range mobile throttled to realistic 4G. Collect multiple samples; do not treat a single remote test as a user-device benchmark.
-- [ ] Investigate API/DB round trips for each poster and HLS segment; avoid unnecessary entitlement lookups only where authorization invariants permit. Review cache design with signed tokens, current visibility/status and revocation checks; never cache private/full media publicly. Separate reviewed API PR.
+- [x] Validate Explore CI, simulated-feed mobile/desktop layout, filters, preview handoff and guest production playback (PR #10 deployed).
+- [ ] Verify authenticated navigation and real-device playback across mobile browsers.
+- [x] Collect three cold and warm samples per frontend version in a synthetic 4G mobile browser lab (results below).
+- [ ] Benchmark real mobile networks, mid-range physical devices, desktop and interaction latency; collect INP with meaningful real interactions.
+- [x] Implement and test non-blocking view-event recording and elimination of redundant entitlement queries (PR #11, not yet deployed). Current video lookup and live exclusive purchase checks remain on each asset request.
+- [ ] Stage and deploy PR #11, then monitor production. Evaluate safe cache design separately without publicly caching private/full media or weakening revocation.
 - [ ] Evaluate a small low-bitrate preview rendition and efficient poster generation for new uploads. Preserve existing R2 objects and reprocess only with an explicit safe migration plan.
 - [ ] Monitor R2 operation counts, Worker latency, Supabase query timings and errors after deploy.
 - [ ] Evaluate server-ranked discovery with a stable pagination cursor; current Explore uses the existing feed ordering and search.
@@ -37,3 +40,17 @@ A single remote HTTP sample (includes proxy/network overhead, not representative
 | First preview segment | 6.13 s | 278,240 B |
 
 Source review: the prior Explore route rendered the Home feed, four posters were eagerly preloaded, Chat was imported directly, and each media request queried the video record in Supabase. The signed initial preview request awaits a view-record write. Supabase performance advisory check returned no warning/critical issues in this sample; that is not a substitute for tracing the actual requests. Browser timing collection was unavailable; no precise Core Web Vitals score is asserted. Baseline media probes can register a small number of views through the existing endpoint.
+
+## Controlled mobile lab (18 Dec 2026)
+Three cold and three warm navigations for each version, Chromium 390×844, 4× CPU throttle, simulated 1.6 Mbps download / 0.75 Mbps upload / 100 ms latency, identical 12 mocked feed records, deterministic API delays and real test HLS fixture. Baseline commit 0e14c957; Explore release 047caef6. Median seconds:
+
+| Metric | Before cold | After cold | Before warm | After warm |
+| --- | ---: | ---: | ---: | ---: |
+| Feed ready | 2.013 | 2.012 | 0.859 | 0.774 |
+| LCP | 2.108 | 2.116 | 0.828 | 0.740 |
+| First visible preview playback (after navigation and scroll) | 5.628 | 6.463 | 5.740 | 6.450 |
+| CLS (unitless) | 0.0006 | 0.0006 | 0 | 0 |
+
+This is a synthetic local comparison, not real mobile data or a measurement of production Supabase/R2 latency. Cold feed and LCP are essentially unchanged; warm navigation modestly improves. Preview playback starts ~0.7–0.8 s later, consistent with scroll-settle delay plus request scheduling. The fixture has a large first segment; measure actual production segments and optimize startup without restoring unrestricted eager downloads. No INP claim from these runs. PR #11 was not part of this comparison.
+
+Creator-media finding: the existing processor deletes the raw source after successful HLS generation. Existing-video editing must use the authorized processed HLS, never re-upload/delete source or regenerate full renditions unnecessarily. Design bounded, isolated preview-clip edits with new versioned paths and a conditional pointer swap; do not deploy before end-to-end storage and failure tests.

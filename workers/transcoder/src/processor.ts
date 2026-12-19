@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import { inspectProbe, renditionSize, renditionLadder, VideoInspectionError, MAX_VIDEO_BYTES } from './video-policy.js'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { generatePreviewEdit, parsePreviewEdit } from './preview-edit.js'
 
 type VideoJob = {
   jobId: string
@@ -480,12 +481,39 @@ async function processJob(job: VideoJob): Promise<void> {
   }
 }
 
+async function readPreviewObject(key: string, maximumBytes: number, signal: AbortSignal): Promise<Buffer> {
+  const object = await s3.send(new GetObjectCommand({ Bucket: bucketName, Key: key }), { abortSignal: signal })
+  if (!object.Body || !('pipe' in object.Body)) throw new Error('Invalid preview source')
+  const stream = object.Body as Readable
+  if (typeof object.ContentLength === 'number' && object.ContentLength > maximumBytes) {
+    stream.destroy()
+    throw new Error('Preview source exceeds size limit')
+  }
+  const chunks: Buffer[] = []
+  let size = 0
+  const abort = () => stream.destroy(new Error('Preview download timed out'))
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    if (signal.aborted) throw new Error('Preview download timed out')
+    for await (const chunk of stream) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      size += bytes.length
+      if (size > maximumBytes) throw new Error('Preview source exceeds size limit')
+      chunks.push(bytes)
+    }
+    return Buffer.concat(chunks)
+  } finally {
+    signal.removeEventListener('abort', abort)
+    stream.destroy()
+  }
+}
+
 const server = createServer(async (request, response) => {
   if (request.method === 'GET' && request.url === '/health') {
     respond(response, 200, { status: 'ok', activeJobs: activeJobs.size })
     return
   }
-  if (request.method !== 'POST' || request.url !== '/process') {
+  if (request.method !== 'POST' || (request.url !== '/process' && request.url !== '/preview-edit')) {
     respond(response, 404, { error: 'Not found.' })
     return
   }
@@ -500,6 +528,28 @@ const server = createServer(async (request, response) => {
   const suppliedSignature = Array.isArray(supplied) ? supplied[0] : supplied
   if (typeof suppliedSignature !== 'string' || !constantTimeEqual(suppliedSignature, hmac(rawBody))) {
     respond(response, 401, { error: 'Unauthorized.' })
+    return
+  }
+
+  if (request.url === '/preview-edit') {
+    let edit
+    try { edit = parsePreviewEdit(JSON.parse(rawBody) as unknown) }
+    catch { respond(response, 400, { error: 'Invalid preview job.' }); return }
+    // Share the existing transcoder capacity. Recheck after reading the body.
+    if (activeJobs.size >= concurrencyLimit || activeJobs.has(edit.jobId)) {
+      respond(response, 503, { error: 'Processor is busy.' })
+      return
+    }
+    activeJobs.set(edit.jobId, -1)
+    try {
+      const result = await generatePreviewEdit(edit, readPreviewObject, runCommand)
+      respond(response, 200, result)
+    } catch {
+      console.warn('Preview edit failed', edit.jobId)
+      respond(response, 422, { error: 'Could not generate the selected preview.' })
+    } finally {
+      activeJobs.delete(edit.jobId)
+    }
     return
   }
 
