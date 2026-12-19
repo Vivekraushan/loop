@@ -39,3 +39,9 @@ export function renditionLadder(width: number, height: number) {
     { resolution: 1080, bitrateKbps: 5000 },
   ].filter(r => r.resolution === 360 || Math.min(width, height) >= r.resolution)
 }
+
+/** Keep the same resolution and bitrate limits, but reduce CPU-intensive
+ * encoder search at HD resolutions on the constrained transcoder. */
+export function encodePreset(width: number, height: number): 'veryfast' | 'superfast' {
+  return Math.max(width, height) >= 1280 ? 'superfast' : 'veryfast'
+}
