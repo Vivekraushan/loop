@@ -3064,3 +3064,6 @@ button.creator-profile-link,
 .my-video-status { font-size: 12px; font-weight: 600; color: #8b560c; }
 .my-video-status-ready { color: #247544; }
 .my-video-status-failed { color: #b82929; }
+
+.my-video-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.my-video-actions button { flex-shrink: 0; }
