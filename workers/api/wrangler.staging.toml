@@ -1,0 +1,34 @@
+name = "loop-api-staging"
+main = "src/index.ts"
+compatibility_date = "2026-05-01"
+workers_dev = true
+
+# Staging: do not substitute production resource names.
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "loop-media-staging"
+
+[[queues.producers]]
+binding = "VIDEO_JOBS"
+queue = "loop-video-jobs-staging"
+
+[[queues.consumers]]
+queue = "loop-video-jobs-staging"
+max_batch_size = 1
+max_retries = 10
+max_concurrency = 1
+
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "2612161604"
+simple = { limit = 240, period = 60 }
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+PAYMENTS_ENABLED = "false"
+APP_ORIGINS = "http://localhost:5173"
+
+[observability]
+enabled = true
