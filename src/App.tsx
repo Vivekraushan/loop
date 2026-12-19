@@ -38,6 +38,8 @@ import {
   compactCount,
   formatDuration,
   loadCreatorDashboard,
+  loadMyVideos,
+  type CreatorVideoItem,
   loadCreatorPayoutHistory,
   loadComments,
   loadFollowedCreatorIds,
@@ -960,6 +962,12 @@ function App() {
   const [profileForm, setProfileForm] = useState({ username: '', display_name: '', avatar_url: '', bio: '' })
   const [profileFormError, setProfileFormError] = useState('')
   const [creatorDashboardOpen, setCreatorDashboardOpen] = useState(false)
+  const [myVideosOpen, setMyVideosOpen] = useState(false)
+  const [myVideos, setMyVideos] = useState<CreatorVideoItem[]>([])
+  const [myVideosLoading, setMyVideosLoading] = useState(false)
+  const [myVideosError, setMyVideosError] = useState('')
+  const [myVideosHasMore, setMyVideosHasMore] = useState(false)
+  const myVideosRequestRef = useRef(0)
   const [creatorDashboardStatus, setCreatorDashboardStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [creatorDashboardError, setCreatorDashboardError] = useState('')
   const [creatorDashboardStats, setCreatorDashboardStats] = useState<CreatorDashboardStats | null>(null)
@@ -1010,7 +1018,7 @@ function App() {
 
   const signedIn = Boolean(session?.user)
   const isExplore = activeNav === 'Explore'
-  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || reportingVideo || profileEditorOpen || creatorDashboardOpen || menuOpen || publicCreatorStatus !== 'idle')
+  const previewEnabled = !(activeVideo || activeStory || activeCommentsVideo || authOpen || uploadModalOpen || storyUploadOpen || shareTarget || chat || reportingVideo || profileEditorOpen || creatorDashboardOpen || myVideosOpen || menuOpen || publicCreatorStatus !== 'idle')
 
   useEffect(() => {
     if (!activeStory) return
@@ -1046,6 +1054,12 @@ function App() {
         setFeedError('')
         setStoryStatus(supabase ? 'loading' : 'demo')
         setCreatorDashboardOpen(false)
+        myVideosRequestRef.current += 1
+        setMyVideosOpen(false)
+        setMyVideos([])
+        setMyVideosLoading(false)
+        setMyVideosError('')
+        setMyVideosHasMore(false)
       }
       if (nextSession) setAuthOpen(false)
     }
@@ -1885,6 +1899,50 @@ function App() {
     setProfileEditorOpen(true)
   }
 
+  function closeMyVideos() {
+    myVideosRequestRef.current += 1
+    setMyVideosOpen(false)
+    setMyVideosLoading(false)
+    setMyVideos([])
+  }
+
+  async function openMyVideos(append = false) {
+    const client = supabase
+    if (!requireSignIn() || !client || !session?.user.id || (append && myVideosLoading)) return
+    const last = append ? myVideos.at(-1) : undefined
+    if (append && !last) return
+    const request = ++myVideosRequestRef.current
+    setMyVideosOpen(true)
+    setMenuOpen(false)
+    setMyVideosLoading(true)
+    setMyVideosError('')
+    if (!append) { setMyVideos([]); setMyVideosHasMore(false) }
+    try {
+      const page = await loadMyVideos(client, last ? { createdAt: last.createdAt, id: last.id } : undefined)
+      if (myVideosRequestRef.current !== request) return
+      setMyVideos(current => append ? [...current, ...page.filter(item => !current.some(old => old.id === item.id))] : page)
+      setMyVideosHasMore(page.length === 24)
+    } catch {
+      if (myVideosRequestRef.current === request) setMyVideosError('Could not load your videos. Try refreshing.')
+    } finally {
+      if (myVideosRequestRef.current === request) setMyVideosLoading(false)
+    }
+  }
+
+  async function playLibraryVideo(item: CreatorVideoItem) {
+    if (!supabase || item.stage !== 'ready') return
+    const request = myVideosRequestRef.current
+    try {
+      const video = await loadPublicVideoById(supabase, item.id)
+      if (myVideosRequestRef.current !== request) return
+      if (!video || video.creatorId !== session?.user.id) throw new Error('Video unavailable.')
+      closeMyVideos()
+      setActiveVideo(toFeedVideo(video))
+    } catch {
+      if (myVideosRequestRef.current === request) setMyVideosError('This video is currently unavailable.')
+    }
+  }
+
   async function openCreatorStudio() {
     if (!requireSignIn() || !supabase) return
     setCreatorDashboardOpen(true)
@@ -2490,6 +2548,7 @@ function App() {
                 {profileError && <p className="profile-state-error" role="alert">{profileError}</p>}
                 <button type="button" onClick={openProfileEditor}><Settings size={16} /> Edit profile</button>
                 <button type="button" onClick={() => void openPublicCreator(session?.user.id)}><Pin size={16} /> My public profile</button>
+                <button type="button" onClick={() => void openMyVideos()}><Play size={16} /> My videos</button>
                 <button type="button" onClick={handleSignOut} disabled={isSigningOut}>
                   <LogOut size={16} /> {isSigningOut ? 'Signing out…' : 'Sign out'}
                 </button>
@@ -2923,6 +2982,33 @@ function App() {
               </button>
             </form>
             {profileFormError && <p className="auth-message auth-message-error" role="alert">{profileFormError}</p>}
+          </section>
+        </div>
+      )}
+
+      {myVideosOpen && (
+        <div className="overlay" onMouseDown={event => event.target === event.currentTarget && closeMyVideos()}>
+          <section className="auth-modal creator-dashboard-modal" role="dialog" aria-modal="true" aria-labelledby="my-videos-title">
+            <button className="modal-close" type="button" onClick={closeMyVideos} aria-label="Close my videos"><X size={19} /></button>
+            <h2 id="my-videos-title">My videos</h2>
+            <p className="auth-description">Your uploads and their current processing status.</p>
+            <button className="button" type="button" disabled={myVideosLoading} onClick={() => void openMyVideos()}>Refresh status</button>
+            {myVideosError && <p className="auth-message auth-message-error" role="alert">{myVideosError}</p>}
+            {myVideosLoading && <p className="comments-state" role="status">Loading videos…</p>}
+            {!myVideosLoading && !myVideosError && myVideos.length === 0 && <p className="comments-state">You haven’t uploaded any videos yet.</p>}
+            <ul className="my-video-list">
+              {myVideos.map(item => (
+                <li key={item.id}>
+                  <div className="my-video-info">
+                    <strong>{item.title}</strong>
+                    <small>{formatDuration(item.durationSeconds)} · {item.visibility === 'exclusive' ? 'Exclusive' : 'Public'} · {new Date(item.createdAt).toLocaleDateString()}</small>
+                    <span className={`my-video-status my-video-status-${item.stage}`}>{({ uploading: 'Uploading', preparing: 'Preparing', queued: 'Waiting in queue', processing: 'Processing', ready: 'Published', failed: 'Failed' })[item.stage]}</span>
+                  </div>
+                  {item.stage === 'ready' && <button type="button" className="button" onClick={() => void playLibraryVideo(item)} aria-label={`Play ${item.title}`}><Play size={15} /> View</button>}
+                </li>
+              ))}
+            </ul>
+            {myVideosHasMore && <button type="button" className="button" disabled={myVideosLoading} onClick={() => void openMyVideos(true)}>Load more</button>}
           </section>
         </div>
       )}
