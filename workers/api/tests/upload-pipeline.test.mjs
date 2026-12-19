@@ -101,7 +101,7 @@ test('P0 upload and queue: strict byte reservation, one-second clip, backoff, un
 
 test('creator removal uses authenticated owner, rejects protection, retries bounded storage cleanup',async t=>{
   const requestBody=[]
-  let outcome='protected', abortCount=0, failDelete=true
+  let outcome='protected', abortCount=0, failDelete=true, caseOpen=false
   const row={video_id:videoId,creator_id:owner,multipart_upload_id:'synthetic-multipart',next_attempt_at:'2020-01-01T00:00:00Z',first_pass_at:null,completed_at:null}
   const unrelated='processed/'+owner+'/00000000-0000-4000-8000-000000000000/keep'
   const objects=new Set([source,prefix+'/full/master.m3u8',unrelated])
@@ -116,6 +116,7 @@ test('creator removal uses authenticated owner, rejects protection, retries boun
   t.mock.method(globalThis,'fetch',async(url,init={})=>{
     const u=new URL(url),p=u.pathname
     if(p==='/auth/v1/user')return Response.json({id:owner})
+    if(p.endsWith('/moderation_cases')){assert.equal(u.searchParams.get('target_id'),'eq.'+videoId);return Response.json(caseOpen?[{id:'synthetic-case'}]:[])}
     if(p.endsWith('/rpc/reserve_video_removal')){requestBody.push(JSON.parse(init.body));return Response.json(outcome)}
     if(p.endsWith('/video_removal_cleanup')){
       if(init.method==='PATCH'){Object.assign(row,JSON.parse(init.body));return Response.json([row])}
@@ -126,6 +127,8 @@ test('creator removal uses authenticated owner, rejects protection, retries boun
   const request=(auth=true)=>worker.fetch(new Request('https://api.test/v1/videos/'+videoId,{method:'DELETE',headers:auth?{Authorization:'Bearer fixture'}:{}}),env)
   assert.equal((await request(false)).status,401)
   assert.equal(requestBody.length,0)
+  caseOpen=true;assert.equal((await request()).status,409);assert.equal(requestBody.length,0)
+  caseOpen=false
   assert.equal((await request()).status,409)
   assert.deepEqual(requestBody[0],{p_video_id:videoId,p_creator_id:owner,p_upload_id:null})
   outcome='active';assert.equal((await request()).status,409)
